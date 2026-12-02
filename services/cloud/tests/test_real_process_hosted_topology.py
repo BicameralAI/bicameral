@@ -46,22 +46,20 @@ def test_tree_digest_is_stable_and_path_sensitive(tmp_path: Path) -> None:
     assert module._tree_digest(first) != module._tree_digest(second)
 
 
-def test_vendored_dashboard_rejects_a_different_bot_commit(tmp_path: Path) -> None:
-    module = _load_script()
+def _vendored_layout(tmp_path: Path, module, *, vendored: str, built: str):
     cloud = tmp_path / "cloud"
     bot = tmp_path / "bot"
-    runtime = tmp_path / "runtime"
     dashboard = cloud / "src" / "bicameral_cloud" / "static" / "dashboard"
     contracts = cloud / "src" / "bicameral_cloud" / "contracts"
     bot_dashboard = bot / "dashboard" / "dist"
     bot_contracts = bot / "protocol" / "hosted-bridge"
-    dashboard.mkdir(parents=True)
-    contracts.mkdir(parents=True)
-    bot_dashboard.mkdir(parents=True)
-    bot_contracts.mkdir(parents=True)
-    (dashboard / "index.html").write_text("same", encoding="utf-8")
-    (bot_dashboard / "index.html").write_text("same", encoding="utf-8")
+    for path in (dashboard, contracts, bot_dashboard, bot_contracts):
+        path.mkdir(parents=True)
+    (dashboard / "index.html").write_text(vendored, encoding="utf-8")
+    (bot_dashboard / "index.html").write_text(built, encoding="utf-8")
     bundle = module._tree_digest(dashboard, exclude=frozenset({"version.json"}))
+    # The vendored provenance names a commit of the retired Bot repository,
+    # which can never equal a monorepo commit.
     (dashboard / "version.json").write_text(
         json.dumps({"bot_commit": "a" * 40, "bundle_sha256": bundle}),
         encoding="utf-8",
@@ -71,15 +69,59 @@ def test_vendored_dashboard_rejects_a_different_bot_commit(tmp_path: Path) -> No
     (bot_contracts / "contract.json").write_bytes(contract)
     digest = module._sha256_bytes(contract)
     (bot_contracts / "contract.sha256").write_text(f"{digest}  contract.json\n")
+    return cloud, bot
 
-    with pytest.raises(module.TopologyError, match="exact Bot commit"):
+
+def test_vendored_dashboard_is_identified_by_its_bundle_not_a_commit(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    cloud, bot = _vendored_layout(tmp_path, module, vendored="same", built="same")
+    runtime = tmp_path / "runtime"
+
+    module._prepare_cloud_runtime(
+        cloud_root=cloud,
+        bot_root=bot,
+        runtime_root=runtime,
+        bot_commit="b" * 40,
+        use_vendored_dashboard=True,
+    )
+
+    served = runtime / "bicameral_cloud" / "static" / "dashboard" / "index.html"
+    assert served.read_text(encoding="utf-8") == "same"
+
+
+def test_vendored_dashboard_rejects_a_bundle_unlike_the_monorepo_build(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    cloud, bot = _vendored_layout(tmp_path, module, vendored="old", built="new")
+
+    with pytest.raises(module.TopologyError, match="differs from the exact Bot build"):
         module._prepare_cloud_runtime(
             cloud_root=cloud,
             bot_root=bot,
-            runtime_root=runtime,
+            runtime_root=tmp_path / "runtime",
             bot_commit="b" * 40,
             use_vendored_dashboard=True,
         )
+
+
+def test_full_run_requires_a_disposable_credential_store(monkeypatch, capsys) -> None:
+    module = _load_script()
+    monkeypatch.setattr(
+        module,
+        "_parse_args",
+        lambda: SimpleNamespace(disposable_host_confirmed=False),
+    )
+    monkeypatch.setattr(
+        module,
+        "_monorepo_components",
+        lambda _root: pytest.fail("topology started without confirmation"),
+    )
+
+    assert module.main() == 2
+    assert "credential store" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -421,13 +463,36 @@ def test_pairing_accepted_without_team_fails_closed(monkeypatch) -> None:
         ),
     )
 
-    with pytest.raises(module.TopologyError, match="without team_id"):
+    with pytest.raises(module.TopologyError, match="without its team") as failure:
         module._check_pairing_requires_team(
             37373,
             "account-1",
             team_id="team-1",
             cloud_access_token="cloud-token-1",
         )
+    module._assert_receipt_safe({"failure": str(failure.value)})
+
+
+def test_pairing_accepted_without_cloud_credential_keeps_a_receipt(
+    monkeypatch,
+) -> None:
+    module = _load_script()
+    responses = iter(
+        (
+            module.HttpResult(400, b'{"kind":"MissingTeamId"}', {}),
+            module.HttpResult(202, b'{"status":"pending","request_handle":"h"}', {}),
+        )
+    )
+    monkeypatch.setattr(module, "_http", lambda *_args, **_kwargs: next(responses))
+
+    with pytest.raises(module.TopologyError, match="Cloud credential") as failure:
+        module._check_pairing_requires_team(
+            37373,
+            "account-1",
+            team_id="team-1",
+            cloud_access_token="cloud-token-1",
+        )
+    module._assert_receipt_safe({"failure": str(failure.value)})
 
 
 def test_pairing_team_comes_from_cloud_tenancy(monkeypatch) -> None:
@@ -737,3 +802,73 @@ def test_factory_attestation_workflow_targets_this_validation_run() -> None:
         }
         & payload.keys()
     )
+
+
+class _RecoveryPage:
+    def __init__(self, url: str, handoff: str | None) -> None:
+        self.url = url
+        self.handoff = handoff
+        self.selectors: list[str] = []
+
+    def wait_for_url(self, predicate, *, timeout: int) -> None:
+        assert predicate(self.url)
+
+    def wait_for_selector(self, selector: str, **_options: object) -> None:
+        self.selectors.append(selector)
+
+    def evaluate(self, _script: str) -> str | None:
+        return self.handoff
+
+
+def test_recovery_to_connect_must_clear_the_stale_handoff() -> None:
+    module = _load_script()
+    origin = "https://localhost:8443"
+    page = _RecoveryPage(f"{origin}/connect", handoff=None)
+
+    outcome = module._await_pairing_recovery(
+        page, origin, stale_handoff="stale", label="recovery"
+    )
+
+    assert outcome == "connect"
+    assert page.selectors == ["#status-card"]
+    with pytest.raises(module.TopologyError, match="stale hosted handoff"):
+        module._await_pairing_recovery(
+            _RecoveryPage(f"{origin}/connect", handoff="stale"),
+            origin,
+            stale_handoff="stale",
+            label="recovery",
+        )
+
+
+def test_recovery_through_restore_must_issue_a_new_handoff() -> None:
+    module = _load_script()
+    origin = "https://localhost:8443"
+
+    outcome = module._await_pairing_recovery(
+        _RecoveryPage(f"{origin}/app", handoff="fresh"),
+        origin,
+        stale_handoff="stale",
+        label="recovery",
+    )
+
+    assert outcome == "restored"
+    with pytest.raises(module.TopologyError, match="stale hosted handoff"):
+        module._await_pairing_recovery(
+            _RecoveryPage(f"{origin}/app", handoff="stale"),
+            origin,
+            stale_handoff="stale",
+            label="recovery",
+        )
+
+
+def test_recovery_never_lands_on_the_removed_dashboard_route() -> None:
+    module = _load_script()
+    origin = "https://localhost:8443"
+
+    with pytest.raises(AssertionError):
+        module._await_pairing_recovery(
+            _RecoveryPage(f"{origin}/dashboard", handoff=None),
+            origin,
+            stale_handoff="stale",
+            label="recovery",
+        )

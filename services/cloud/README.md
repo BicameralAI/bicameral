@@ -150,7 +150,8 @@ Run the supporting integration topology used by downstream hosted browser
 journeys:
 
 ```bash
-python scripts/run_real_process_hosted_topology.py --factory-commit <Factory commit>
+python scripts/run_real_process_hosted_topology.py \
+  --factory-commit <Factory commit> --disposable-host-confirmed
 ```
 
 The harness takes the Bot, MCP and Cloud from this monorepo at its current
@@ -158,13 +159,23 @@ commit. These paths must have no uncommitted changes. Each daemon pairs with a
 team that the harness gets from Cloud, and it enrolls against the disposable
 Cloud, never the production origin.
 
+Run it only in a disposable OS account or VM with its own credential store.
+The daemon keyring entries have fixed names, so a temporary `HOME` does not
+keep the test daemons away from your real entries. Without
+`--disposable-host-confirmed` the harness exits before it starts anything.
+
+`--use-vendored-dashboard` serves Cloud's committed dashboard and requires its
+bundle digest to equal the dashboard built from this commit.
+
 > [!WARNING]
 > The full journey does not pass yet. Cloud enrollment needs the daemon
-> proof-signing key from the OS keyring, and a disposable test home has no
-> keyring. The harness stops at pairing and names this cause. In
-> `--terminal-user-journey` mode the daemon cannot trust the self-signed
-> disposable Cloud, so the receipt records enrollment as `not_run`. See
-> [#21](https://github.com/BicameralAI/bicameral/issues/21).
+> proof-signing key from the OS keyring, and the harness does not give the
+> daemons an isolated keyring
+> ([#109](https://github.com/BicameralAI/bicameral/issues/109)). The harness
+> stops at pairing and names this cause. In `--terminal-user-journey` mode the
+> daemon cannot trust the self-signed disposable Cloud, so the receipt records
+> enrollment as `not_run`; that mode is not yet run against current `main`.
+> See [#21](https://github.com/BicameralAI/bicameral/issues/21).
 
 The command requires Docker, Node/npm, recent stable Rust/Cargo (Cargo 1.85+),
 `uv`, Git, and loopback port access. It allocates isolated ports; starts

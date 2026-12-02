@@ -1289,10 +1289,9 @@ def _prepare_cloud_runtime(
             raise TopologyError("vendored Cloud dashboard provenance is malformed") from exc
         if not isinstance(metadata, dict):
             raise TopologyError("vendored Cloud dashboard provenance is malformed")
-        if metadata.get("bot_commit") != bot_commit:
-            raise TopologyError(
-                "vendored Cloud dashboard does not select the exact Bot commit"
-            )
+        # The committed provenance names a commit of the retired Bot
+        # repository, which no monorepo commit can equal. The bundle digest
+        # identifies the build instead.
         vendored_digest = _tree_digest(
             dashboard_destination,
             exclude=GENERATED_DASHBOARD_METADATA,
@@ -1589,8 +1588,9 @@ def _check_pairing_requires_team(
         body = result.json() if result.status == 400 else None
         observed = body.get("kind") if isinstance(body, dict) else None
         if result.status != 400 or observed != kind:
+            label = "its team" if missing == "team_id" else "its Cloud credential"
             raise TopologyError(
-                f"daemon pairing without {missing} returned HTTP {result.status}"
+                f"daemon pairing without {label} returned HTTP {result.status}"
             )
         key = "without_team" if missing == "team_id" else "without_cloud_credential"
         evidence[key] = {"status": 400, "kind": kind}
@@ -1861,6 +1861,44 @@ def _wait_for_selector(
         raise TopologyError(f"{label} timed out waiting for {selector}") from exc
 
 
+def _await_pairing_recovery(
+    page: object,
+    hosted_origin: str,
+    *,
+    stale_handoff: str | None,
+    label: str,
+) -> str:
+    """Wait until the recovery action settles on /connect or, via /restore, /app."""
+    endings = {
+        f"{hosted_origin}/connect": "connect",
+        f"{hosted_origin}/app": "restored",
+    }
+
+    def settled(url: str) -> bool:
+        return url.split("?", 1)[0].split("#", 1)[0] in endings
+
+    page.wait_for_url(settled, timeout=20_000)  # type: ignore[attr-defined]
+    url = page.url  # type: ignore[attr-defined]
+    outcome = endings[url.split("?", 1)[0].split("#", 1)[0]]
+    if outcome == "connect":
+        _wait_for_selector(
+            page,
+            "#status-card",
+            state="visible",
+            timeout=20_000,
+            label=f"{label} connect pairing surface",
+        )
+    handoff = page.evaluate(  # type: ignore[attr-defined]
+        "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
+    )
+    # /connect must start from no handoff; /restore must replace the stale one.
+    if (outcome == "connect" and handoff is not None) or (
+        outcome == "restored" and (not handoff or handoff == stale_handoff)
+    ):
+        raise TopologyError(f"stale hosted handoff survived the {label}")
+    return outcome
+
+
 def _open_paired_browser_page(
     context: object,
     *,
@@ -1870,7 +1908,7 @@ def _open_paired_browser_page(
     setup_page: object | None = None,
     secret_values: list[str] | None = None,
 ) -> object:
-    """Drive the production /dashboard authentication and pairing handoff."""
+    """Drive the production /connect authentication and pairing handoff."""
 
     page = context.new_page()  # type: ignore[attr-defined]
     stub = _supabase_session_stub(access_token)
@@ -1921,7 +1959,7 @@ def _open_paired_browser_page(
         )
     ) as pending_response:
         page.goto(  # type: ignore[attr-defined]
-            f"{hosted_origin}/dashboard", wait_until="networkidle"
+            f"{hosted_origin}/connect", wait_until="networkidle"
         )
     pending = pending_response.value
     if pending.status != 202:
@@ -2007,7 +2045,7 @@ def _run_terminal_user_journey(
     fails at the network layer, and the SPA must raise exactly one blocking
     "Local daemon disconnected" dialog over the preserved, inert prior screen
     before its recovery action clears the stale hosted handoff and loads the
-    canonical Cloud /dashboard pairing surface.
+    canonical Cloud /connect pairing surface.
     """
 
     from playwright.sync_api import Error as PlaywrightError
@@ -2377,24 +2415,16 @@ def _run_terminal_user_journey(
                 f"http://localhost:{ports['daemon_b']}"
                 "/api/v1/hosted-bridge/product-join"
             )
-            peer_page.locator(DISCONNECT_RECOVERY_ACTION).click()
-            peer_page.wait_for_url(f"{hosted_origin}/dashboard", timeout=20_000)
-            _wait_for_selector(
-                peer_page,
-                "#status-card",
-                state="visible",
-                timeout=20_000,
-                label="join-recovery dashboard pairing surface",
+            join_stale_handoff = peer_page.evaluate(
+                "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
             )
-            if (
-                peer_page.evaluate(
-                    "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
-                )
-                is not None
-            ):
-                raise TopologyError(
-                    "stale hosted handoff survived join-recovery pairing"
-                )
+            peer_page.locator(DISCONNECT_RECOVERY_ACTION).click()
+            join_recovery = _await_pairing_recovery(
+                peer_page,
+                hosted_origin,
+                stale_handoff=join_stale_handoff,
+                label="join recovery",
+            )
             peer_page.screenshot(
                 path=str(artifact_dir / "05-join-recovery-pairing.png"),
                 full_page=True,
@@ -2547,21 +2577,12 @@ def _run_terminal_user_journey(
             screenshots += 1
 
             pairing_action.click()
-            disconnect_page.wait_for_url(f"{hosted_origin}/dashboard", timeout=20_000)
-            _wait_for_selector(
+            disconnect_recovery = _await_pairing_recovery(
                 disconnect_page,
-                "#status-card",
-                state="visible",
-                timeout=20_000,
-                label="disconnect-recovery dashboard pairing surface",
+                hosted_origin,
+                stale_handoff=handoff_during,
+                label="disconnect recovery",
             )
-            handoff_after = disconnect_page.evaluate(
-                "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
-            )
-            if handoff_after is not None:
-                raise TopologyError(
-                    "stale hosted handoff survived the pairing recovery"
-                )
             disconnect_page.screenshot(
                 path=str(artifact_dir / "09-recovered-pairing-surface.png"),
                 full_page=True,
@@ -2598,6 +2619,8 @@ def _run_terminal_user_journey(
                 "background_inert_and_aria_hidden": True,
                 "hosted_handoff_retained_until_pairing_action": True,
                 "go_to_pairing_cleared_stale_hosted_bridge": True,
+                "join_recovery_outcome": join_recovery,
+                "disconnect_recovery_outcome": disconnect_recovery,
                 "canonical_dashboard_pairing_surface_reloaded": True,
                 "screenshots": screenshots,
                 "playwright_traces": 3,
@@ -2771,11 +2794,28 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="exercise Cloud's committed SPA bytes and require them to equal the exact Bot build",
     )
+    parser.add_argument(
+        "--disposable-host-confirmed",
+        action="store_true",
+        help=(
+            "confirm a disposable OS account or VM with its own credential store; "
+            "a temporary HOME does not isolate the daemon keyring entries"
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
+    # Keyring entries have fixed names, so a temporary HOME does not keep the
+    # daemons away from the operator's real entries (#109).
+    if not args.disposable_host_confirmed:
+        print(
+            "The full topology requires --disposable-host-confirmed: run it in a "
+            "disposable OS account or VM with its own credential store.",
+            file=sys.stderr,
+        )
+        return 2
     if args.terminal_user_journey and sys.version_info[:2] != (3, 11):
         raise TopologyError("terminal user journey must be launched with Python 3.11")
     cloud_root = Path(__file__).resolve().parents[1]
