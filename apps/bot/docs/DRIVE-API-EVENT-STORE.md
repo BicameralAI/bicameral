@@ -93,7 +93,7 @@ The deterministic suite does not prove:
 
 - real Google OAuth/token refresh;
 - OS-backed secret persistence;
-- real Shared Drive creation, ledger-folder creation, and the domain share on the folder (daemon-side storage setup, ARCH-0007 Decision 2);
+- real Shared Drive creation, limited-access ledger-folder creation, verification of inherited-permission restrictions, and individual Product-member ACL grants/revocations (ARCH-0007 revision pending);
 - real `files.create`, `files.list`, or `files.get` behavior;
 - shared-drive behavior against a real account;
 - provider object identity binding under Google metadata;
