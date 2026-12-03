@@ -97,8 +97,12 @@ pub struct FolderAclJournal {
     pub pending_revocations: BTreeSet<String>,
 }
 
-/// Why a reconciliation could not run at all. No provider permission was
-/// changed when one of these is returned.
+/// Why a reconciliation stopped. Errors detected before the first provider
+/// mutation (invalid desired set, identity or scope mismatch, unreadable
+/// journal) change nothing. A journal or scope failure *after* revocations
+/// began can leave some already applied; every such intent was journaled
+/// before its provider call, so the next run resolves it by enumeration.
+/// Treat an error as "state unknown, reconcile again", never as "unchanged".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AclReconcileError {
     /// The desired set is malformed (invalid identity, the owner listed as
@@ -516,9 +520,13 @@ pub async fn reconcile_member_acl(
         let Some(email) = permission.email.as_deref() else {
             continue;
         };
+        // A permission whose removal is pending stays slated for removal
+        // even if its member is desired again: it is revoked and re-granted,
+        // never silently re-adopted while its removal is unresolved.
         if is_owner(permission, &owner)
             || !desired.contains_key(email)
             || !is_member_writer(permission, email)
+            || journal.pending_revocations.contains(&permission.id)
         {
             continue;
         }
@@ -635,10 +643,14 @@ pub async fn reconcile_member_acl(
                 store_journal(secrets, folder_id, &journal)?;
                 report.granted.push(member_ref.clone());
             }
-            // Outcome unknown: keep the pending intent for the next run.
+            // Outcome unknown: the mutation may still be in flight. Keep
+            // the pending intent and stop: no further grant is sent until
+            // the next run has resolved this one by observation.
             Err(DriveProvisionError::Unresolved { .. })
             | Err(DriveProvisionError::Network { .. }) => {
                 report.unresolved.push(format!("grant:{member_ref}"));
+                report.grants_withheld = true;
+                break;
             }
             Err(_) => {
                 journal.members.remove(member_ref);
@@ -738,6 +750,9 @@ mod tests {
         list_calls: AtomicUsize,
         /// Permission injected externally just before the given list call.
         inject_before_list: Mutex<Option<(usize, DirectPermission)>>,
+        /// Limited access is lifted externally right after the given list
+        /// call (0-based), i.e. in the middle of a run.
+        unlimit_after_list: Mutex<Option<usize>>,
     }
 
     impl AclModel {
@@ -757,6 +772,7 @@ mod tests {
                 grant_calls: AtomicUsize::new(0),
                 list_calls: AtomicUsize::new(0),
                 inject_before_list: Mutex::new(None),
+                unlimit_after_list: Mutex::new(None),
             }
         }
 
@@ -918,6 +934,9 @@ mod tests {
                 }
             }
             let perms = self.direct();
+            if *self.unlimit_after_list.lock().unwrap() == Some(call) {
+                *self.folder_limited.lock().unwrap() = false;
+            }
             Box::pin(async move { Ok(perms) })
         }
         fn confirm_ledger_folder<'a>(
@@ -1139,6 +1158,46 @@ mod tests {
             .filter(|p| p.role == "writer")
             .collect();
         assert_eq!(writers.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn unresolved_grant_stops_every_later_grant_in_the_run() {
+        let model = AclModel::new();
+        *model.grant_mode.lock().unwrap() = Mode::ApplyUnresolved;
+        let secrets = InMemorySecretsStore::new();
+        let members = [
+            member("m-1", "alice@example.com"),
+            member("m-2", "bob@example.com"),
+            member("m-3", "carol@example.com"),
+        ];
+        let first = reconcile(&model, &secrets, &members).await.unwrap();
+        assert!(!first.verified);
+        assert!(first.grants_withheld);
+        assert_eq!(first.unresolved.len(), 1, "{first:?}");
+        assert_eq!(
+            model.grant_calls.load(Ordering::SeqCst),
+            1,
+            "no grant is sent while an earlier one may still be in flight"
+        );
+        let journal = recorded_folder_acl(&secrets, FOLDER).unwrap().unwrap();
+        assert_eq!(
+            journal.members.len(),
+            1,
+            "only the in-flight intent is recorded"
+        );
+        assert!(journal
+            .members
+            .values()
+            .all(|binding| binding.state == MemberAclState::GrantPending));
+
+        // The next run resolves the ambiguous grant by observation first,
+        // then grants the rest once each.
+        *model.grant_mode.lock().unwrap() = Mode::Apply;
+        let second = reconcile(&model, &secrets, &members).await.unwrap();
+        assert!(second.verified, "{second:?}");
+        assert_eq!(second.adopted.len(), 1);
+        assert_eq!(second.granted.len(), 2);
+        assert_eq!(model.member_writers().len(), 3);
     }
 
     #[tokio::test]
@@ -1447,6 +1506,93 @@ mod tests {
                 BTreeSet::from(["bob@example.com".to_string()])
             );
         }
+    }
+
+    #[tokio::test]
+    async fn scope_lost_mid_run_blocks_grants_or_verification() {
+        // Lifted right after the first enumeration: the pre-grant scope
+        // check refuses before any grant.
+        let model = AclModel::new();
+        *model.unlimit_after_list.lock().unwrap() = Some(0);
+        let secrets = InMemorySecretsStore::new();
+        let outcome = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")]).await;
+        assert!(
+            matches!(outcome, Err(AclReconcileError::FolderScope(_)))
+                || outcome.as_ref().is_ok_and(|report| !report.verified),
+            "{outcome:?}"
+        );
+        assert_eq!(model.grant_calls.load(Ordering::SeqCst), 0);
+
+        // Lifted right after the final verification's enumeration: grants
+        // happened, but the post-enumeration scope check fails verification.
+        let model = AclModel::new();
+        let secrets = InMemorySecretsStore::new();
+        let calls_before_verify = {
+            let probe = AclModel::new();
+            let probe_secrets = InMemorySecretsStore::new();
+            reconcile(&probe, &probe_secrets, &[member("m-1", "bob@example.com")])
+                .await
+                .unwrap();
+            probe.list_calls.load(Ordering::SeqCst)
+        };
+        *model.unlimit_after_list.lock().unwrap() = Some(calls_before_verify - 1);
+        let report = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")])
+            .await
+            .unwrap();
+        assert_eq!(model.grant_calls.load(Ordering::SeqCst), 1);
+        assert!(!report.verified, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn member_desired_again_while_its_revocation_is_pending_is_not_readopted() {
+        let model = AclModel::new();
+        let secrets = InMemorySecretsStore::new();
+        let alice = member("m-1", "alice@example.com");
+        let bob = member("m-2", "bob@example.com");
+        let carol = member("m-3", "carol@example.com");
+        assert!(
+            reconcile(&model, &secrets, &[alice.clone(), bob.clone()])
+                .await
+                .unwrap()
+                .verified
+        );
+        // Alice is removed, but the revocation outcome is unknown.
+        *model.revoke_mode.lock().unwrap() = Mode::LostUnresolved;
+        let removed = reconcile(&model, &secrets, &[bob.clone()]).await.unwrap();
+        assert!(!removed.verified);
+        let pending = recorded_folder_acl(&secrets, FOLDER)
+            .unwrap()
+            .unwrap()
+            .pending_revocations;
+        assert_eq!(pending.len(), 1);
+
+        // Alice is desired again (and carol is new) while the revocation is
+        // still unresolved: the pending permission is not re-adopted and no
+        // grant is made.
+        let grants_before = model.grant_calls.load(Ordering::SeqCst);
+        let again = reconcile(
+            &model,
+            &secrets,
+            &[alice.clone(), bob.clone(), carol.clone()],
+        )
+        .await
+        .unwrap();
+        assert!(again.grants_withheld, "{again:?}");
+        assert!(!again.adopted.contains(&"m-1".to_string()));
+        assert_eq!(model.grant_calls.load(Ordering::SeqCst), grants_before);
+
+        // Once removal is confirmed: revoked, then re-granted cleanly.
+        *model.revoke_mode.lock().unwrap() = Mode::Apply;
+        let settled = reconcile(&model, &secrets, &[alice, bob, carol])
+            .await
+            .unwrap();
+        assert!(settled.verified, "{settled:?}");
+        assert!(recorded_folder_acl(&secrets, FOLDER)
+            .unwrap()
+            .unwrap()
+            .pending_revocations
+            .is_empty());
+        assert_eq!(model.member_writers().len(), 3);
     }
 
     #[tokio::test]
