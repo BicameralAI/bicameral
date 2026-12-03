@@ -75,7 +75,7 @@
       <ul class="onboarding-benefits">
         <li>Your Bicameral event store stays in your Google Drive.</li>
         <li>The connection uses Google OAuth and only the permissions you approve.</li>
-        <li>Google will ask to let Bicameral see and edit files in your Drive. Bicameral only reads and writes the Product ledger folder. Ledger folders use limited access, with individual permissions for verified Product members. Domain-wide access is not granted.</li>
+        <li>Google will ask to let Bicameral see and edit files in your Drive. Bicameral only reads and writes the Product ledger folder. Setup limits access on each new ledger folder. It does not grant domain-wide access or add other Product members.</li>
         <li>This is optional now. You can connect later from Settings.</li>
       </ul>
     </section>

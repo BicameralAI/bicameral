@@ -7647,7 +7647,34 @@ async fn hosted_bridge_command(
     // when, and only when, a live daemon-authored `Ready` selection session
     // holds that exact folder. The runtime fails closed without the stamp.
     let validated_event_store_folder =
-        crate::google_resource_selection::validated_event_store_folder(&state, &command).await;
+        match crate::google_resource_selection::validated_event_store_folder(
+            &state, &session, &command,
+        )
+        .await
+        {
+            crate::google_resource_selection::EventStoreFolderValidation::Validated(folder) => {
+                Some(folder)
+            }
+            crate::google_resource_selection::EventStoreFolderValidation::Refused {
+                state: resource_state,
+                message,
+            } => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "event_store_not_ready",
+                        "kind": "ProviderResourceNotReady",
+                        "state": resource_state,
+                        "message": message,
+                    })),
+                )
+                    .into_response();
+            }
+            crate::google_resource_selection::EventStoreFolderValidation::NotRequested
+            | crate::google_resource_selection::EventStoreFolderValidation::NoMatchingSelection => {
+                None
+            }
+        };
 
     let authority = bicameral_api::tool_request::AuthorityContext {
         actor_id: format!("bridge:{}", session.cloud_account_id),
