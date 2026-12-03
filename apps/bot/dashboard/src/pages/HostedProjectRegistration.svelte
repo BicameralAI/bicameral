@@ -244,8 +244,9 @@
             {#if folderPhase !== "failed"}
               <span class="substrate-hint" data-testid="create-drive-folder-note"
                 >Bicameral creates the Product ledger folder in a Bicameral
-                shared drive. The only sharing change it makes is to share that
-                folder with your organization.</span
+                shared drive. The ledger folder has limited access. It is not shared with
+                your organization. Access for other Product members is granted
+                individually after their membership is verified.</span
               >
             {/if}
           {/if}
