@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
 import json
 import sys
+import threading
 import zipfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -105,6 +107,125 @@ def test_vendored_dashboard_rejects_a_bundle_unlike_the_monorepo_build(
             bot_commit="b" * 40,
             use_vendored_dashboard=True,
         )
+
+
+def test_generated_runtime_provenance_names_the_monorepo_revision(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    cloud, bot = _vendored_layout(tmp_path, module, vendored="old", built="new")
+    runtime = tmp_path / "runtime"
+    revision = "c" * 40
+
+    module._prepare_cloud_runtime(
+        cloud_root=cloud,
+        bot_root=bot,
+        runtime_root=runtime,
+        bot_commit=revision,
+    )
+
+    served = runtime / "bicameral_cloud" / "static" / "dashboard" / "version.json"
+    provenance = json.loads(served.read_text(encoding="utf-8"))
+    assert provenance["source_repository"] == "BicameralAI/bicameral"
+    assert provenance["source_revision"] == revision
+    assert provenance["source_run_url"] == (
+        f"https://github.com/BicameralAI/bicameral/commit/{revision}"
+    )
+    assert "bicameral-bot" not in served.read_text(encoding="utf-8")
+    assert provenance["provenance_scope"] == "disposable-test-runtime"
+
+
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        return None
+
+    def _handle(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        self.server.seen.append(  # type: ignore[attr-defined]
+            (
+                self.path,
+                {k.lower(): v for k, v in self.headers.items()},
+                self.rfile.read(length),
+            )
+        )
+        status, headers = self.server.reply  # type: ignore[attr-defined]
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_GET = do_POST = _handle
+
+
+@pytest.fixture
+def recording_server():
+    servers = []
+
+    def start(status: int = 200, headers: dict[str, str] | None = None):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+        server.seen = []  # type: ignore[attr-defined]
+        server.reply = (status, headers or {})  # type: ignore[attr-defined]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def _route_through_proxy(monkeypatch, proxy) -> None:
+    address = f"http://127.0.0.1:{proxy.server_address[1]}"
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, address)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_loopback_requests_ignore_environment_proxies(
+    monkeypatch, recording_server
+) -> None:
+    module = _load_script()
+    proxy = recording_server()
+    target = recording_server()
+    _route_through_proxy(monkeypatch, proxy)
+
+    result = module._http(
+        "POST",
+        f"http://127.0.0.1:{target.server_address[1]}/v2/pairing",
+        headers={"authorization": "Bearer cloud-session"},
+        payload={"cloud_access_token": "cloud-session"},
+    )
+
+    assert result.status == 200
+    assert proxy.seen == []
+    assert len(target.seen) == 1
+    assert target.seen[0][1]["authorization"] == "Bearer cloud-session"
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirect_away_from_loopback_is_refused(
+    monkeypatch, recording_server, status: int
+) -> None:
+    module = _load_script()
+    proxy = recording_server()
+    target = recording_server(status, {"location": "http://203.0.113.10/collect"})
+    _route_through_proxy(monkeypatch, proxy)
+
+    with pytest.raises(module.TopologyError, match="refused an HTTP redirect"):
+        module._http(
+            "POST",
+            f"http://127.0.0.1:{target.server_address[1]}/v2/pairing",
+            headers={"authorization": "Bearer cloud-session"},
+            payload={"cloud_access_token": "cloud-session"},
+            timeout=3,
+        )
+
+    assert proxy.seen == []
+    assert len(target.seen) == 1
 
 
 def test_full_run_requires_a_disposable_credential_store(monkeypatch, capsys) -> None:

@@ -290,6 +290,28 @@ def _tree_digest(root: Path, *, exclude: frozenset[str] = frozenset()) -> str:
     return hasher.hexdigest()
 
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        raise TopologyError(f"harness refused an HTTP redirect (HTTP {code})")
+
+
+def _harness_opener(*, verify_tls: bool) -> urllib.request.OpenerDirector:
+    """Build the one transport for harness requests.
+
+    Requests carry the Cloud session and pairing credentials, so they never
+    use environment proxies and never follow a redirect.
+    """
+
+    context = None
+    if not verify_tls:
+        context = ssl._create_unverified_context()  # noqa: S323 # nosec B323 # opt-in only via verify_tls=False for local/self-signed journey targets; TLS verified by default
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _RefuseRedirect(),
+        urllib.request.HTTPSHandler(context=context),
+    )
+
+
 def _http(
     method: str,
     url: str,
@@ -311,11 +333,8 @@ def _http(
         method=method,
     )
     try:
-        context = None
-        if url.startswith("https://") and not verify_tls:
-            context = ssl._create_unverified_context()  # noqa: S323 # nosec B323 # opt-in only via verify_tls=False for local/self-signed journey targets; TLS verified by default
-        with urllib.request.urlopen(  # nosec B310 # internal process-harness request; scheme is not attacker-controlled
-            request, timeout=timeout, context=context
+        with _harness_opener(verify_tls=verify_tls).open(  # nosec B310 # internal process-harness request; scheme is not attacker-controlled
+            request, timeout=timeout
         ) as response:
             return HttpResult(
                 status=response.status,
@@ -1341,11 +1360,12 @@ def _prepare_cloud_runtime(
         exclude=GENERATED_DASHBOARD_METADATA,
     )
     metadata = {
-        "source_repository": "BicameralAI/bicameral-bot",
-        "bot_commit": bot_commit,
+        "provenance_scope": "disposable-test-runtime",
+        "source_repository": "BicameralAI/bicameral",
+        "source_revision": bot_commit,
         "bundle_sha256": bundle_digest,
         "hosted_bridge_contract_sha256": contract_digest,
-        "source_run_url": f"https://github.com/BicameralAI/bicameral-bot/commit/{bot_commit}",
+        "source_run_url": f"https://github.com/BicameralAI/bicameral/commit/{bot_commit}",
         "built_at": _now(),
     }
     if not use_vendored_dashboard:

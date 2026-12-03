@@ -164,6 +164,13 @@ The daemon keyring entries have fixed names, so a temporary `HOME` does not
 keep the test daemons away from your real entries. Without
 `--disposable-host-confirmed` the harness exits before it starts anything.
 
+Harness HTTP requests carry the Cloud session and pairing credentials. They
+ignore `HTTP_PROXY` and `HTTPS_PROXY`, and the harness stops on any redirect.
+
+The generated runtime writes `version.json` with `source_repository`
+`BicameralAI/bicameral`, the commit as `source_revision`, and
+`provenance_scope` `disposable-test-runtime`. It is not a release attestation.
+
 `--use-vendored-dashboard` serves Cloud's committed dashboard and requires its
 bundle digest to equal the dashboard built from this commit.
 
