@@ -118,6 +118,15 @@ pub trait DriveStorageProvisioner: Send + Sync {
         name: &'a str,
     ) -> ProvisionFuture<'a, String>;
 
+    /// A Shared Drive organizer can always bypass limited folder inheritance.
+    /// Require the connected owner to be its only organizer before provisioning.
+    fn verify_shared_drive_organizers<'a>(
+        &'a self,
+        access_token: &'a str,
+        drive_id: &'a str,
+        owner_email: &'a str,
+    ) -> ProvisionFuture<'a, ()>;
+
     /// Limit a newly created ledger folder: inherited Workspace/Drive access
     /// cannot grant content access. Organizer access remains per Google policy.
     fn limit_folder_access<'a>(
@@ -360,6 +369,70 @@ impl DriveStorageProvisioner for HttpDriveStorageProvisioner {
                     safe_message: "Google Drive returned a folder without an id.".into(),
                 }),
             }
+        })
+    }
+
+    fn verify_shared_drive_organizers<'a>(
+        &'a self,
+        access_token: &'a str,
+        drive_id: &'a str,
+        owner_email: &'a str,
+    ) -> ProvisionFuture<'a, ()> {
+        Box::pin(async move {
+            let owner_email = validated_member_email(owner_email)
+                .ok_or(DriveProvisionError::Refused)?;
+            let mut page_token: Option<String> = None;
+            let mut owner_is_organizer = false;
+            for _ in 0..50 {
+                let mut request = self.client
+                    .get(format!("{}/files/{}/permissions", self.base_url, drive_id))
+                    .query(&[
+                        ("supportsAllDrives", "true"),
+                        ("pageSize", "100"),
+                        ("fields", "nextPageToken,permissions(type,role,emailAddress)"),
+                    ]);
+                if let Some(token) = &page_token {
+                    request = request.query(&[("pageToken", token.as_str())]);
+                }
+                let response = self.send(request, access_token).await?;
+                if response.status().as_u16() != 200 {
+                    return Err(status_error(response.status().as_u16()));
+                }
+                let json = read_json(response).await?;
+                let permissions = json["permissions"].as_array().ok_or_else(|| {
+                    DriveProvisionError::Provider {
+                        safe_message: "Google Drive did not enumerate Shared Drive organizers.".into(),
+                    }
+                })?;
+                for permission in permissions {
+                    if permission["role"].as_str() == Some("organizer") {
+                        if permission["type"].as_str() != Some("user")
+                            || !permission["emailAddress"].as_str()
+                                .is_some_and(|email| email.eq_ignore_ascii_case(&owner_email))
+                        {
+                            return Err(DriveProvisionError::Provider {
+                                safe_message: "Shared Drive contains an organizer outside the Product owner identity.".into(),
+                            });
+                        }
+                        owner_is_organizer = true;
+                    }
+                }
+                match json["nextPageToken"].as_str().filter(|token| !token.is_empty()) {
+                    Some(next) if page_token.as_deref() != Some(next) => {
+                        page_token = Some(next.to_string());
+                    }
+                    Some(_) => return Err(DriveProvisionError::Provider {
+                        safe_message: "Google Drive repeated a Shared Drive permission page.".into(),
+                    }),
+                    None if owner_is_organizer => return Ok(()),
+                    None => return Err(DriveProvisionError::Provider {
+                        safe_message: "Google Drive did not confirm the Product owner as sole organizer.".into(),
+                    }),
+                }
+            }
+            Err(DriveProvisionError::Provider {
+                safe_message: "Shared Drive permission enumeration exceeded the safety limit.".into(),
+            })
         })
     }
 
@@ -772,6 +845,14 @@ async fn provision_and_validate(
 
     let drive = resolve_shared_drive(provisioner, secrets, access_token, &account).await?;
 
+    // Drive organizers can always open limited folders. Do not provision into
+    // an existing drive with unrelated organizers, even if its folder ACL is restricted.
+    provisioner
+        .verify_shared_drive_organizers(access_token, &drive.id, &owner_email)
+        .await
+        .map_err(|error| provision_error_refusal(&error,
+            "Google Drive did not confirm the Product owner as sole Shared Drive organizer."))?;
+
     let folder_id = provisioner
         .create_folder(access_token, &drive.id, &ledger_folder_name(now))
         .await
@@ -823,6 +904,7 @@ pub(crate) mod test_support {
         FindDrives(String),
         CreateDrive { name: String, request_id: String },
         CreateFolder { drive_id: String, name: String },
+        VerifyDrive { drive_id: String, owner_email: String },
         LimitFolder(String),
         VerifyFolder { folder_id: String, owner_email: String },
         GrantUser { folder_id: String, email: String },
@@ -840,6 +922,7 @@ pub(crate) mod test_support {
         /// `created-drive-N` is produced.
         pub(crate) create_results: Mutex<Vec<Result<SharedDriveFacts, DriveProvisionError>>>,
         pub(crate) folder: Result<String, DriveProvisionError>,
+        pub(crate) drive_acl: Result<(), DriveProvisionError>,
         pub(crate) limit: Result<(), DriveProvisionError>,
         pub(crate) verify: Result<(), DriveProvisionError>,
         pub(crate) grant: Result<String, DriveProvisionError>,
@@ -872,6 +955,7 @@ pub(crate) mod test_support {
                 listed: Mutex::new(Vec::new()),
                 create_results: Mutex::new(Vec::new()),
                 folder: Ok("ledger-folder-1".into()),
+                drive_acl: Ok(()),
                 limit: Ok(()),
                 verify: Ok(()),
                 grant: Ok("member-permission".into()),
@@ -981,6 +1065,16 @@ pub(crate) mod test_support {
                 name: name.into(),
             });
             let result = self.folder.clone();
+            Box::pin(async move { result })
+        }
+
+        fn verify_shared_drive_organizers<'a>(
+            &'a self, _access_token: &'a str, drive_id: &'a str, owner_email: &'a str,
+        ) -> ProvisionFuture<'a, ()> {
+            self.record(Call::VerifyDrive {
+                drive_id: drive_id.into(), owner_email: owner_email.into()
+            });
+            let result = self.drive_acl.clone();
             Box::pin(async move { result })
         }
 
@@ -1122,6 +1216,7 @@ mod tests {
         )));
         // Folder inheritance is disabled and verified; no domain grant.
         assert_eq!(limit_calls(&provisioner), vec![Call::LimitFolder("ledger-folder-1".into())]);
+        assert!(calls.contains(&Call::VerifyDrive { drive_id: "created-drive-1".into(), owner_email: "owner@example.com".into() }));
         assert!(calls.contains(&Call::VerifyFolder { folder_id: "ledger-folder-1".into(), owner_email: "owner@example.com".into() }));
         assert!(!calls.iter().any(|c| matches!(c, Call::GrantUser { .. })));
 
@@ -1619,4 +1714,39 @@ mod tests {
         let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
         live.verify_limited_folder("token", "folder-1", "owner@example.com").await.unwrap();
     }
+    #[tokio::test]
+    async fn shared_drive_with_unrelated_organizer_fails_before_folder_creation() {
+        let mut provisioner = ScriptedProvisioner::workspace();
+        provisioner.drive_acl = Err(DriveProvisionError::Provider {
+            safe_message: "Shared Drive contains an organizer outside the Product owner identity.".into(),
+        });
+        let outcome = run(&provisioner, &FolderProbe::in_drive("created-drive-1"),
+            &InMemorySecretsStore::new()).await;
+        assert!(matches!(outcome, SelectionOutcome::Failed { state: ProviderResourceState::NotReady, .. }));
+        assert!(!provisioner.calls().iter().any(|call| matches!(call, Call::CreateFolder { .. })));
+    }
+
+    #[tokio::test]
+    async fn live_drive_organizer_audit_rejects_another_manager() {
+        let (base, _) = spawn_drive_stub(vec![
+            (200, serde_json::json!({"permissions": [
+                {"type": "user", "emailAddress": "owner@example.com", "role": "organizer"},
+                {"type": "user", "emailAddress": "other@example.com", "role": "organizer"}
+            ]})),
+        ]).await;
+        let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+        assert!(live.verify_shared_drive_organizers("token", "drive-1", "owner@example.com").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn live_drive_organizer_audit_accepts_owner_only() {
+        let (base, _) = spawn_drive_stub(vec![
+            (200, serde_json::json!({"permissions": [
+                {"type": "user", "emailAddress": "owner@example.com", "role": "organizer"}
+            ]})),
+        ]).await;
+        let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+        live.verify_shared_drive_organizers("token", "drive-1", "owner@example.com").await.unwrap();
+    }
+
 }
