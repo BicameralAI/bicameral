@@ -114,8 +114,9 @@ pub trait DriveStorageProvisioner: Send + Sync {
         drive_id: &'a str,
     ) -> ProvisionFuture<'a, Option<SharedDriveFacts>>;
 
-    /// `drives.list` filtered to an exact name. Diagnostic only: provisioning
-    /// never adopts a drive from this listing.
+    /// `drives.list` filtered to an exact name. Provisioning never adopts a
+    /// drive from this listing; owner selection uses it only to refuse an
+    /// ambiguous choice. A listing that may be incomplete is an error.
     fn find_shared_drives_by_name<'a>(
         &'a self,
         access_token: &'a str,
@@ -455,7 +456,7 @@ impl DriveStorageProvisioner for HttpDriveStorageProvisioner {
         Box::pin(async move {
             // Drive query strings quote with `'`; escape `\` and `'`.
             let escaped = name.replace('\\', "\\\\").replace('\'', "\\'");
-            let fields = format!("drives({DRIVE_CAPABILITY_FIELDS})");
+            let fields = format!("nextPageToken,drives({DRIVE_CAPABILITY_FIELDS})");
             let request = self
                 .client
                 .get(format!("{}/drives", self.base_url))
@@ -469,6 +470,18 @@ impl DriveStorageProvisioner for HttpDriveStorageProvisioner {
                 return Err(status_error(response.status().as_u16()));
             }
             let json = read_json(response).await?;
+            // A further page means the listing is not complete; anything
+            // that relies on it (ambiguity refusal) must not see a partial set.
+            if json
+                .get("nextPageToken")
+                .is_some_and(|token| !token.is_null())
+            {
+                return Err(DriveProvisionError::Provider {
+                    safe_message: "Google Drive listed more shared drives with the Bicameral \
+                                   name than can be checked."
+                        .into(),
+                });
+            }
             json["drives"]
                 .as_array()
                 .ok_or_else(|| DriveProvisionError::Provider {
@@ -952,10 +965,17 @@ pub struct DriveStorageHint {
     /// never create a second drive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_request_id: Option<String>,
-    /// When the pending request id was recorded. Owner recovery only binds a
-    /// drive created at or after this instant.
+    /// When the pending request id was recorded. Owner selection only binds
+    /// a drive created at or after this instant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub create_requested_at: Option<DateTime<Utc>>,
+    /// Provenance: set when `shared_drive_id` was chosen by the owner
+    /// through [`bind_owner_selected_shared_drive`] rather than returned by
+    /// this daemon's own `drives.create`. It records that the binding is
+    /// the owner's explicit selection, not proof that the drive is the one
+    /// the lost request created.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_selected_at: Option<DateTime<Utc>>,
 }
 
 impl DriveStorageHint {
@@ -967,6 +987,7 @@ impl DriveStorageHint {
             && !blank(&self.create_request_id)
             && !(self.shared_drive_id.is_some() && self.create_request_id.is_some())
             && (self.create_request_id.is_some() || self.create_requested_at.is_none())
+            && (self.shared_drive_id.is_some() || self.owner_selected_at.is_none())
     }
 }
 
@@ -1112,9 +1133,10 @@ const HINT_WRITE_FAILED_MESSAGE: &str =
      Try again.";
 
 const LOST_CREATE_MESSAGE: &str =
-    "Google created the Bicameral shared drive earlier but its identity was not confirmed. \
-     Recover storage setup by supplying that shared drive's ID; no drive is adopted by name \
-     and no second drive is created.";
+    "An earlier request to create the Bicameral shared drive may have succeeded, but its result \
+     was not received and Bicameral cannot tell which drive it created. No second drive is \
+     created and none is adopted by name. To continue, choose the shared drive yourself by its \
+     ID; Bicameral accepts it only if it is the single matching candidate.";
 
 /// Validate an individual Google identity. Authority must also be checked
 /// against canonical Product membership by the caller before any grant.
@@ -1174,6 +1196,7 @@ async fn resolve_shared_drive(
                 shared_drive_id: None,
                 create_request_id: Some(request_id.clone()),
                 create_requested_at: Some(now),
+                owner_selected_at: None,
             };
             store_hint(secrets, account_email, &hint).map_err(hint_refusal)?;
             request_id
@@ -1189,6 +1212,7 @@ async fn resolve_shared_drive(
                 shared_drive_id: Some(drive.id.clone()),
                 create_request_id: None,
                 create_requested_at: None,
+                owner_selected_at: None,
             };
             // The drive exists, but setup must not proceed on an identity that
             // is not durably recorded: a later retry could not find it again.
@@ -1207,7 +1231,7 @@ async fn resolve_shared_drive(
         }
         // An earlier attempt with this request id already created the drive
         // but its id was never recorded. Keep the request id and fail closed
-        // for owner recovery; never adopt a name match.
+        // for explicit owner selection; never adopt a name match.
         Err(DriveProvisionError::AlreadyExists) if reused_request => Err(refusal(
             ProviderResourceState::ActionNeeded,
             LOST_CREATE_MESSAGE,
@@ -1220,25 +1244,44 @@ async fn resolve_shared_drive(
     }
 }
 
-/// Owner-authorized recovery for a Shared Drive created under the pending
-/// request id whose response was lost.
+/// Explicit owner selection of the Shared Drive to use after a
+/// `drives.create` whose response was lost.
 ///
-/// The owner supplies the drive id (it is never discovered by name). The
-/// daemon binds it only when: a create request is pending for the connected
-/// account; the drive exists, is usable, carries the Bicameral display name
-/// and was created at or after the pending request was recorded; and the
+/// Google exposes no way to read back the `requestId` a drive was created
+/// with, and retrying the create with the same id returns a conflict, not
+/// the drive. The daemon therefore cannot prove which drive the lost request
+/// created and does not claim to: a matching name, creation time and
+/// organizer are not request identity. This is the owner's own authorized
+/// choice, made through a paired session, and it is recorded as such
+/// (`owner_selected_at`).
+///
+/// It is accepted only when every check passes: a create request is pending
+/// for the connected account; the owner explicitly confirmed the selection;
+/// the drive exists, is usable, carries the Bicameral display name and was
+/// created at or after the request was recorded; it is the *only* drive
+/// visible to the account that matches those conditions (any other
+/// candidate, or one without a creation time, makes the choice ambiguous and
+/// is refused, so an unrelated later drive cannot be silently bound); and the
 /// connected owner is its only privileged member. The pending request is
-/// cleared in the same verified write that records the drive id, so a
+/// cleared in the same verified write that records the selection, so a
 /// failure leaves the request in place and never mints a new one.
-pub async fn bind_pending_shared_drive(
+pub async fn bind_owner_selected_shared_drive(
     provisioner: &dyn DriveStorageProvisioner,
     secrets: &dyn bicameral_config::SecretsStore,
     access_token: &str,
-    drive_id: &str,
+    selection: OwnerDriveSelection<'_>,
+    now: DateTime<Utc>,
 ) -> Result<SharedDriveFacts, Refusal> {
     const NOT_BINDABLE: &str =
-        "That shared drive cannot be bound to the pending Bicameral storage request.";
-    let drive_id = drive_id.trim();
+        "That shared drive cannot be selected for the pending Bicameral storage request.";
+    if !selection.owner_confirmed {
+        return Err(refusal(
+            ProviderResourceState::ActionNeeded,
+            "Confirm that you are choosing this shared drive yourself. Bicameral cannot prove \
+             which drive the earlier request created.",
+        ));
+    }
+    let drive_id = selection.shared_drive_id.trim();
     if drive_id.is_empty()
         || drive_id
             .chars()
@@ -1270,6 +1313,12 @@ pub async fn bind_pending_shared_drive(
         Ok(None) => return Err(refusal(ProviderResourceState::NotReady, NOT_BINDABLE)),
         Err(error) => return Err(provision_error_refusal(&error, NOT_BINDABLE)),
     };
+    let is_candidate = |facts: &SharedDriveFacts| {
+        facts.name == BICAMERAL_SHARED_DRIVE_NAME
+            && facts
+                .created_time
+                .is_none_or(|created| created >= requested_at)
+    };
     if drive.id != drive_id
         || !drive.usable()
         || drive.name != BICAMERAL_SHARED_DRIVE_NAME
@@ -1278,6 +1327,27 @@ pub async fn bind_pending_shared_drive(
             .is_some_and(|created| created >= requested_at)
     {
         return Err(refusal(ProviderResourceState::NotReady, NOT_BINDABLE));
+    }
+    // Ambiguity refusal: every visible drive that could equally be "the" one
+    // counts, usable or not. An incomplete listing is an error, not "none".
+    let listed = provisioner
+        .find_shared_drives_by_name(access_token, BICAMERAL_SHARED_DRIVE_NAME)
+        .await
+        .map_err(|error| provision_error_refusal(&error, NOT_BINDABLE))?;
+    let mut candidates: Vec<&str> = listed
+        .iter()
+        .filter(|facts| is_candidate(facts))
+        .map(|facts| facts.id.as_str())
+        .collect();
+    candidates.sort_unstable();
+    candidates.dedup();
+    if candidates != [drive_id] {
+        return Err(refusal(
+            ProviderResourceState::ActionNeeded,
+            "More than one shared drive could be the one the earlier request created, or the \
+             selected drive is not visible in the listing. Bicameral will not choose between \
+             them. Remove or rename the drives you do not want, then select again.",
+        ));
     }
     provisioner
         .verify_shared_drive_organizers(access_token, drive_id, &owner_email)
@@ -1292,9 +1362,19 @@ pub async fn bind_pending_shared_drive(
         shared_drive_id: Some(drive.id.clone()),
         create_request_id: None,
         create_requested_at: None,
+        owner_selected_at: Some(now),
     };
     store_hint(secrets, &owner_email, &bound).map_err(hint_refusal)?;
     Ok(drive)
+}
+
+/// The owner's explicit choice of Shared Drive, as supplied through a paired
+/// session. `owner_confirmed` must be true: the owner acknowledges that the
+/// daemon cannot prove the drive's provenance.
+#[derive(Debug, Clone, Copy)]
+pub struct OwnerDriveSelection<'a> {
+    pub shared_drive_id: &'a str,
+    pub owner_confirmed: bool,
 }
 
 /// Daemon-validated ledger storage and the Google identity it was validated
@@ -1958,6 +2038,7 @@ mod tests {
                 shared_drive_id: Some("stored-drive".into()),
                 create_request_id: None,
                 create_requested_at: None,
+                owner_selected_at: None,
             },
         )
         .unwrap();
@@ -1986,6 +2067,7 @@ mod tests {
                 shared_drive_id: Some("deleted-drive".into()),
                 create_request_id: None,
                 create_requested_at: None,
+                owner_selected_at: None,
             },
         )
         .unwrap();
@@ -2068,6 +2150,7 @@ mod tests {
                 shared_drive_id: None,
                 create_request_id: Some("req-earlier".into()),
                 create_requested_at: Some(chrono::Utc::now()),
+                owner_selected_at: None,
             },
         )
         .unwrap();
@@ -2256,6 +2339,7 @@ mod tests {
                 shared_drive_id: Some("drive-a".into()),
                 create_request_id: None,
                 create_requested_at: None,
+                owner_selected_at: None,
             },
         )
         .unwrap();
@@ -2875,6 +2959,8 @@ mod tests {
             r#"{"owner@example.com":{"shared_drive_id":"d","create_request_id":"r"}}"#,
             r#"{"Owner@Example.com":{"shared_drive_id":"d"}}"#,
             r#"{"owner@example.com":{"create_requested_at":"2026-12-03T00:00:00Z"}}"#,
+            r#"{"owner@example.com":{"owner_selected_at":"2026-12-03T00:00:00Z"}}"#,
+            r#"{"owner@example.com":{"create_request_id":"r","owner_selected_at":"2026-12-03T00:00:00Z"}}"#,
             r#"{"owner@example.com":{"shared_drive_id":"d","unknown_field":1}}"#,
             r#"["owner@example.com"]"#,
         ] {
@@ -2910,9 +2996,23 @@ mod tests {
                 shared_drive_id: None,
                 create_request_id: Some("req-lost".into()),
                 create_requested_at: Some(requested_at),
+                owner_selected_at: None,
             },
         )
         .unwrap();
+    }
+
+    fn select(id: &str) -> OwnerDriveSelection<'_> {
+        OwnerDriveSelection {
+            shared_drive_id: id,
+            owner_confirmed: true,
+        }
+    }
+
+    /// Make `facts` visible both to `drives.get` and to the name listing.
+    fn visible(provisioner: &ScriptedProvisioner, facts: SharedDriveFacts) {
+        provisioner.drives.lock().unwrap().push(facts.clone());
+        provisioner.listed.lock().unwrap().push(facts);
     }
 
     fn recovered_drive(id: &str, created: chrono::DateTime<chrono::Utc>) -> SharedDriveFacts {
@@ -2928,14 +3028,20 @@ mod tests {
         let secrets = InMemorySecretsStore::new();
         pending_hint(&secrets, requested_at);
         let provisioner = ScriptedProvisioner::workspace();
-        provisioner.drives.lock().unwrap().push(recovered_drive(
-            "lost-drive",
-            requested_at + chrono::Duration::seconds(1),
-        ));
+        visible(
+            &provisioner,
+            recovered_drive("lost-drive", requested_at + chrono::Duration::seconds(1)),
+        );
 
-        let bound = bind_pending_shared_drive(&provisioner, &secrets, "token", "lost-drive")
-            .await
-            .unwrap();
+        let bound = bind_owner_selected_shared_drive(
+            &provisioner,
+            &secrets,
+            "token",
+            select("lost-drive"),
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
         assert_eq!(bound.id, "lost-drive");
         assert!(provisioner.calls().contains(&Call::VerifyDrive {
             drive_id: "lost-drive".into(),
@@ -2947,7 +3053,15 @@ mod tests {
                 shared_drive_id: Some("lost-drive".into()),
                 create_request_id: None,
                 create_requested_at: None,
+                owner_selected_at: load_hint(&secrets, ACCOUNT).unwrap().owner_selected_at,
             }
+        );
+        assert!(
+            load_hint(&secrets, ACCOUNT)
+                .unwrap()
+                .owner_selected_at
+                .is_some(),
+            "the binding records that it was the owner's selection"
         );
 
         let outcome = run(&provisioner, &FolderProbe::in_drive("lost-drive"), &secrets).await;
@@ -3012,13 +3126,20 @@ mod tests {
             pending_hint(&secrets, requested_at);
             let mut provisioner = ScriptedProvisioner::workspace();
             provisioner.drive_acl = acl;
-            if let Some(visible) = visible {
-                provisioner.drives.lock().unwrap().push(visible);
+            if let Some(facts) = visible {
+                provisioner.drives.lock().unwrap().push(facts.clone());
+                provisioner.listed.lock().unwrap().push(facts);
             }
             assert!(
-                bind_pending_shared_drive(&provisioner, &secrets, "token", id)
-                    .await
-                    .is_err(),
+                bind_owner_selected_shared_drive(
+                    &provisioner,
+                    &secrets,
+                    "token",
+                    select(id),
+                    chrono::Utc::now()
+                )
+                .await
+                .is_err(),
                 "{id}"
             );
             let hint = load_hint(&secrets, ACCOUNT).unwrap();
@@ -3036,11 +3157,15 @@ mod tests {
             .lock()
             .unwrap()
             .push(recovered_drive("any", chrono::Utc::now()));
-        assert!(
-            bind_pending_shared_drive(&provisioner, &secrets, "token", "any")
-                .await
-                .is_err()
-        );
+        assert!(bind_owner_selected_shared_drive(
+            &provisioner,
+            &secrets,
+            "token",
+            select("any"),
+            chrono::Utc::now()
+        )
+        .await
+        .is_err());
         assert_eq!(load_hint(&secrets, ACCOUNT).unwrap(), Default::default());
     }
 
@@ -3051,16 +3176,16 @@ mod tests {
         let secrets = FaultyStore::failing_write(1);
         pending_hint(&secrets, requested_at);
         let provisioner = ScriptedProvisioner::workspace();
-        provisioner
-            .drives
-            .lock()
-            .unwrap()
-            .push(recovered_drive("lost-drive", requested_at));
-        assert!(
-            bind_pending_shared_drive(&provisioner, &secrets, "token", "lost-drive")
-                .await
-                .is_err()
-        );
+        visible(&provisioner, recovered_drive("lost-drive", requested_at));
+        assert!(bind_owner_selected_shared_drive(
+            &provisioner,
+            &secrets,
+            "token",
+            select("lost-drive"),
+            chrono::Utc::now()
+        )
+        .await
+        .is_err());
         assert_eq!(
             load_hint(&secrets, ACCOUNT)
                 .unwrap()
@@ -3068,6 +3193,159 @@ mod tests {
                 .as_deref(),
             Some("req-lost")
         );
+    }
+
+    /// The selection is refused, nothing is recorded and the request stays.
+    async fn assert_selection_refused(
+        provisioner: &ScriptedProvisioner,
+        secrets: &InMemorySecretsStore,
+        selection: OwnerDriveSelection<'_>,
+    ) -> Refusal {
+        let refused = bind_owner_selected_shared_drive(
+            provisioner,
+            secrets,
+            "token",
+            selection,
+            chrono::Utc::now(),
+        )
+        .await
+        .expect_err("selection must be refused");
+        let hint = load_hint(secrets, ACCOUNT).unwrap();
+        assert_eq!(hint.create_request_id.as_deref(), Some("req-lost"));
+        assert!(hint.shared_drive_id.is_none() && hint.owner_selected_at.is_none());
+        assert!(!provisioner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::CreateDrive { .. } | Call::CreateFolder { .. })));
+        refused
+    }
+
+    #[tokio::test]
+    async fn unrelated_later_same_owner_drive_makes_selection_ambiguous() {
+        // The owner (or anyone on their account) created a second drive named
+        // "Bicameral" after the request was recorded. Both match name, time
+        // and organizer; neither can be proven to be the lost create, so
+        // selecting either is refused rather than inferred.
+        let requested_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        for chosen in ["lost-drive", "unrelated-later"] {
+            let secrets = InMemorySecretsStore::new();
+            pending_hint(&secrets, requested_at);
+            let provisioner = ScriptedProvisioner::workspace();
+            visible(
+                &provisioner,
+                recovered_drive("lost-drive", requested_at + chrono::Duration::seconds(1)),
+            );
+            visible(
+                &provisioner,
+                recovered_drive(
+                    "unrelated-later",
+                    requested_at + chrono::Duration::minutes(3),
+                ),
+            );
+            let (state, _) = assert_selection_refused(&provisioner, &secrets, select(chosen)).await;
+            assert_eq!(state, ProviderResourceState::ActionNeeded, "{chosen}");
+            assert!(
+                !provisioner
+                    .calls()
+                    .iter()
+                    .any(|call| matches!(call, Call::VerifyDrive { .. })),
+                "an ambiguous choice is refused before any further provider step"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn selection_ambiguity_counts_unusable_and_undated_candidates() {
+        let requested_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let others = [
+            SharedDriveFacts {
+                can_add_children: false,
+                ..recovered_drive("unusable-twin", requested_at)
+            },
+            SharedDriveFacts {
+                created_time: None,
+                ..drive("undated-twin")
+            },
+        ];
+        for other in others {
+            let secrets = InMemorySecretsStore::new();
+            pending_hint(&secrets, requested_at);
+            let provisioner = ScriptedProvisioner::workspace();
+            visible(&provisioner, recovered_drive("lost-drive", requested_at));
+            provisioner.listed.lock().unwrap().push(other.clone());
+            assert_selection_refused(&provisioner, &secrets, select("lost-drive")).await;
+        }
+        // Older same-name drives cannot be the lost create and do not count.
+        let secrets = InMemorySecretsStore::new();
+        pending_hint(&secrets, requested_at);
+        let provisioner = ScriptedProvisioner::workspace();
+        visible(&provisioner, recovered_drive("lost-drive", requested_at));
+        provisioner.listed.lock().unwrap().push(recovered_drive(
+            "older-twin",
+            requested_at - chrono::Duration::days(1),
+        ));
+        assert!(bind_owner_selected_shared_drive(
+            &provisioner,
+            &secrets,
+            "token",
+            select("lost-drive"),
+            chrono::Utc::now()
+        )
+        .await
+        .is_ok());
+    }
+
+    #[tokio::test]
+    async fn selection_requires_explicit_confirmation_and_a_visible_listing() {
+        let requested_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        // Not confirmed: refused before any provider call.
+        let secrets = InMemorySecretsStore::new();
+        pending_hint(&secrets, requested_at);
+        let provisioner = ScriptedProvisioner::workspace();
+        visible(&provisioner, recovered_drive("lost-drive", requested_at));
+        assert_selection_refused(
+            &provisioner,
+            &secrets,
+            OwnerDriveSelection {
+                shared_drive_id: "lost-drive",
+                owner_confirmed: false,
+            },
+        )
+        .await;
+        assert!(provisioner.calls().is_empty());
+
+        // `drives.get` sees the drive but the listing does not: the
+        // uniqueness check cannot be made, so the selection is refused.
+        let secrets = InMemorySecretsStore::new();
+        pending_hint(&secrets, requested_at);
+        let provisioner = ScriptedProvisioner::workspace();
+        provisioner
+            .drives
+            .lock()
+            .unwrap()
+            .push(recovered_drive("lost-drive", requested_at));
+        assert_selection_refused(&provisioner, &secrets, select("lost-drive")).await;
+    }
+
+    #[tokio::test]
+    async fn live_name_listing_with_a_further_page_is_an_error() {
+        let (base, _) = spawn_drive_stub(vec![(
+            200,
+            serde_json::json!({
+                "nextPageToken": "more",
+                "drives": [{
+                    "id": "d1", "name": BICAMERAL_SHARED_DRIVE_NAME,
+                    "createdTime": "2026-12-01T00:00:00Z",
+                    "capabilities": {"canAddChildren": true, "canShare": true}
+                }]
+            }),
+        )])
+        .await;
+        let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+        assert!(live
+            .find_shared_drives_by_name("token", BICAMERAL_SHARED_DRIVE_NAME)
+            .await
+            .is_err());
     }
 
     // ── Organizer drift and readiness revalidation ──

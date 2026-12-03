@@ -453,8 +453,8 @@ pub fn resource_selection_routes() -> Router<AppState> {
             post(resource_selection_start),
         )
         .route(
-            "/api/v1/setup/google/resource-selection/recover-drive",
-            post(resource_selection_recover_drive),
+            "/api/v1/setup/google/resource-selection/select-drive",
+            post(resource_selection_select_drive),
         )
         .route(
             "/api/v1/setup/google/resource-selection/:session_id",
@@ -671,26 +671,34 @@ async fn resource_selection_status(
     }
 }
 
-/// Body of the owner-authorized Shared Drive recovery request.
+/// Body of the owner's explicit Shared Drive selection.
 #[derive(Debug, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RecoverDriveRequest {
+struct SelectDriveRequest {
     shared_drive_id: String,
+    /// The owner acknowledges choosing the drive themselves: the daemon
+    /// cannot prove which drive a lost `drives.create` produced.
+    owner_confirms_selection: bool,
 }
 
-/// `POST /setup/google/resource-selection/recover-drive`: bind the Shared
-/// Drive that Google created under a pending request whose response was
-/// lost, so setup can continue without creating a second drive.
+/// `POST /setup/google/resource-selection/select-drive`: after a
+/// `drives.create` whose response was lost, the owner explicitly chooses
+/// the Shared Drive to use, so setup can continue without creating a second
+/// drive.
 ///
-/// Requires a valid hosted-bridge session and the stored Google `drive`
-/// credential. The drive id is supplied by the owner and is never found
-/// by name; [`crate::google_drive_provisioning::bind_pending_shared_drive`]
-/// performs every check and changes nothing unless all of them pass. No
-/// folder, grant or Product is created here.
-async fn resource_selection_recover_drive(
+/// This is an owner selection contract, not automatic recovery: the daemon
+/// does not infer that the drive is the one its request created. It requires
+/// a valid hosted-bridge session, the stored Google `drive` credential and
+/// `owner_confirms_selection: true`; the drive id is supplied by the owner and
+/// is never found by name.
+/// [`crate::google_drive_provisioning::bind_owner_selected_shared_drive`]
+/// performs every check (including refusing when more than one drive could
+/// be the one) and changes nothing unless all of them pass. No folder, grant
+/// or Product is created here.
+async fn resource_selection_select_drive(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    request: Result<Json<RecoverDriveRequest>, axum::extract::rejection::JsonRejection>,
+    request: Result<Json<SelectDriveRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     use crate::routes::GoogleDriveAccessTokenError;
 
@@ -705,7 +713,7 @@ async fn resource_selection_recover_drive(
             Json(ResourceSelectionProjection {
                 provider: "google".into(),
                 state: ProviderResourceState::NotReady,
-                message: "Supply the shared drive ID to recover.".into(),
+                message: "Supply the shared drive ID and confirm that you are choosing it.".into(),
                 resource: None,
             }),
         )
@@ -723,18 +731,22 @@ async fn resource_selection_recover_drive(
         }
     };
     let _single_flight = state.drive_provisioning_lock.lock().await;
-    let outcome = crate::google_drive_provisioning::bind_pending_shared_drive(
+    let outcome = crate::google_drive_provisioning::bind_owner_selected_shared_drive(
         state.drive_storage_provisioner.as_ref(),
         state.secrets_store.as_ref(),
         &access_token,
-        &request.shared_drive_id,
+        crate::google_drive_provisioning::OwnerDriveSelection {
+            shared_drive_id: &request.shared_drive_id,
+            owner_confirmed: request.owner_confirms_selection,
+        },
+        Utc::now(),
     )
     .await;
     let (status, state, message) = match outcome {
         Ok(_) => (
             StatusCode::OK,
             ProviderResourceState::PendingSelection,
-            "Shared drive recovered. Set up storage again to create the ledger folder.".to_string(),
+            "Shared drive selected. Set up storage again to create the ledger folder.".to_string(),
         ),
         Err((state, message)) => (StatusCode::CONFLICT, state, message),
     };
@@ -1919,7 +1931,7 @@ mod tests {
         );
     }
 
-    const RECOVER_URI: &str = "/api/v1/setup/google/resource-selection/recover-drive";
+    const SELECT_URI: &str = "/api/v1/setup/google/resource-selection/select-drive";
 
     async fn post_body(
         app: &Router,
@@ -1948,16 +1960,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recover_drive_route_is_paired_only_and_binds_the_lost_drive() {
+    async fn select_drive_route_is_paired_only_and_requires_explicit_confirmation() {
         use crate::google_drive_provisioning::{load_hint, store_hint, DriveStorageHint};
         let provisioner = Arc::new(ScriptedProvisioner::workspace());
         let requested_at = Utc::now() - chrono::Duration::minutes(2);
-        provisioner.drives.lock().unwrap().push(
-            crate::google_drive_provisioning::SharedDriveFacts {
-                created_time: Some(requested_at + chrono::Duration::seconds(3)),
-                ..crate::google_drive_provisioning::test_support::drive("lost-drive")
-            },
-        );
+        let lost = crate::google_drive_provisioning::SharedDriveFacts {
+            created_time: Some(requested_at + chrono::Duration::seconds(3)),
+            ..crate::google_drive_provisioning::test_support::drive("lost-drive")
+        };
+        provisioner.drives.lock().unwrap().push(lost.clone());
+        provisioner.listed.lock().unwrap().push(lost);
         let (app, state) = setup_app(provisioner.clone(), CountingProbe::in_drive("lost-drive"));
         store_google_credential(&state, Some(DRIVE_SCOPE), Some(3600), Utc::now());
         store_hint(
@@ -1967,16 +1979,17 @@ mod tests {
                 shared_drive_id: None,
                 create_request_id: Some("req-lost".into()),
                 create_requested_at: Some(requested_at),
+                owner_selected_at: None,
             },
         )
         .unwrap();
-        let body = r#"{"shared_drive_id":"lost-drive"}"#;
+        let body = r#"{"shared_drive_id":"lost-drive","owner_confirms_selection":true}"#;
 
         for token in [None, Some("not-a-paired-token")] {
-            let (status, _) = post_body(&app, RECOVER_URI, token, body).await;
+            let (status, _) = post_body(&app, SELECT_URI, token, body).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
-        let (status, _) = post_body(&app, RECOVER_URI, None, "not json").await;
+        let (status, _) = post_body(&app, SELECT_URI, None, "not json").await;
         assert_eq!(
             status,
             StatusCode::UNAUTHORIZED,
@@ -1988,21 +2001,34 @@ mod tests {
         );
         let (status, _) = post_body(
             &app,
-            RECOVER_URI,
+            SELECT_URI,
             Some(BRIDGE_TOKEN),
-            r#"{"shared_drive_id":"lost-drive","adopt_by_name":true}"#,
+            r#"{"shared_drive_id":"lost-drive","owner_confirms_selection":true,"adopt_by_name":true}"#,
         )
         .await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
+        // Without explicit confirmation the selection is not made.
+        for unconfirmed in [
+            r#"{"shared_drive_id":"lost-drive"}"#,
+            r#"{"shared_drive_id":"lost-drive","owner_confirms_selection":false}"#,
+        ] {
+            let (status, _) = post_body(&app, SELECT_URI, Some(BRIDGE_TOKEN), unconfirmed).await;
+            assert_ne!(status, StatusCode::OK, "{unconfirmed}");
+        }
+        assert!(
+            provisioner.calls().is_empty(),
+            "unconfirmed requests reach no provider"
+        );
 
-        let (status, json) = post_body(&app, RECOVER_URI, Some(BRIDGE_TOKEN), body).await;
+        let (status, json) = post_body(&app, SELECT_URI, Some(BRIDGE_TOKEN), body).await;
         assert_eq!(status, StatusCode::OK, "{json}");
         let hint = load_hint(state.secrets_store.as_ref(), "owner@example.com").unwrap();
         assert_eq!(hint.shared_drive_id.as_deref(), Some("lost-drive"));
         assert_eq!(hint.create_request_id, None);
+        assert!(hint.owner_selected_at.is_some());
         assert!(!provisioner
             .calls()
             .iter()
-            .any(|call| matches!(call, Call::FindDrives(_) | Call::CreateDrive { .. })));
+            .any(|call| matches!(call, Call::CreateDrive { .. } | Call::CreateFolder { .. })));
     }
 }
