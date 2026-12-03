@@ -1,12 +1,11 @@
 //! Daemon-side provisioning of Google Drive Product storage (ARCH-0007
 //! Decision 2, #50).
 //!
-//! On an explicit owner action the daemon finds or creates the Bicameral
-//! Shared Drive, creates one ledger folder in it, and shares that folder
-//! with the owner's Google Workspace domain. That domain grant is the only
-//! permission change this module makes: it never adds individual accounts,
-//! never shares the Shared Drive itself, never shares outside the owner's
-//! domain or by public link, and never touches any other file.
+//! On explicit owner action the daemon creates a ledger folder, disables
+//! inherited permissions, and verifies limited access before marking it Ready.
+//! It never grants the owner's Workspace domain rights. The authenticated
+//! owner retains organizer access; additional members require a separately
+//! authenticated canonical Product-membership grant and revocation pathway.
 //!
 //! Authority boundary: provisioning yields a folder candidate only. The
 //! caller still validates the folder through the Drive metadata probe
@@ -119,13 +118,39 @@ pub trait DriveStorageProvisioner: Send + Sync {
         name: &'a str,
     ) -> ProvisionFuture<'a, String>;
 
-    /// `permissions.create` on a folder: `type=domain`, `role=writer`,
-    /// no discovery, no notification email.
-    fn share_folder_with_domain<'a>(
+    /// Limit a newly created ledger folder: inherited Workspace/Drive access
+    /// cannot grant content access. Organizer access remains per Google policy.
+    fn limit_folder_access<'a>(
         &'a self,
         access_token: &'a str,
         folder_id: &'a str,
-        domain: &'a str,
+    ) -> ProvisionFuture<'a, ()>;
+
+    /// Read back the effective limited-access flag before any Product setup
+    /// can report Ready. A 200/empty child listing is NOT verification.
+    fn verify_limited_folder<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+    ) -> ProvisionFuture<'a, ()>;
+
+    /// Individual user permission capability for a future, *canonically*
+    /// authorized member grant. Not authority itself; do not call from a
+    /// browser, domain match or unsigned Join ticket.
+    fn grant_member_access<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+        member_email: &'a str,
+    ) -> ProvisionFuture<'a, String>;
+
+    /// Remove a direct permission previously bound to a canonical member.
+    /// Revocation is not complete until effective access is checked again.
+    fn revoke_member_access<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+        permission_id: &'a str,
     ) -> ProvisionFuture<'a, ()>;
 }
 
@@ -337,34 +362,116 @@ impl DriveStorageProvisioner for HttpDriveStorageProvisioner {
         })
     }
 
-    fn share_folder_with_domain<'a>(
+    fn limit_folder_access<'a>(
         &'a self,
         access_token: &'a str,
         folder_id: &'a str,
-        domain: &'a str,
     ) -> ProvisionFuture<'a, ()> {
         Box::pin(async move {
-            let request = self
-                .client
-                .post(format!("{}/files/{}/permissions", self.base_url, folder_id))
+            let request = self.client.patch(format!("{}/files/{}", self.base_url, folder_id))
+                .query(&[("supportsAllDrives", "true"), ("fields", "inheritedPermissionsDisabled")])
+                .json(&serde_json::json!({"inheritedPermissionsDisabled": true}));
+            let response = self.send(request, access_token).await?;
+            if response.status().as_u16() != 200 {
+                return Err(status_error(response.status().as_u16()));
+            }
+            // A successful PATCH alone is not proof of effective limited access.
+            Ok(())
+        })
+    }
+
+    fn verify_limited_folder<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+    ) -> ProvisionFuture<'a, ()> {
+        Box::pin(async move {
+            let request = self.client.get(format!("{}/files/{}", self.base_url, folder_id))
+                .query(&[
+                    ("supportsAllDrives", "true"),
+                    ("fields", "id,mimeType,inheritedPermissionsDisabled,capabilities(canListChildren)"),
+                ]);
+            let response = self.send(request, access_token).await?;
+            if response.status().as_u16() != 200 {
+                return Err(status_error(response.status().as_u16()));
+            }
+            let metadata = read_json(response).await?;
+            if metadata["id"].as_str() != Some(folder_id)
+                || metadata["mimeType"].as_str()
+                    != Some(crate::google_resource_selection::DRIVE_FOLDER_MIME_TYPE)
+                || metadata["inheritedPermissionsDisabled"].as_bool() != Some(true)
+                || metadata["capabilities"]["canListChildren"].as_bool() != Some(true)
+            {
+                return Err(DriveProvisionError::Provider {
+                    safe_message: "Google Drive did not confirm limited ledger-folder access.".into(),
+                });
+            }
+            Ok(())
+        })
+    }
+
+    fn grant_member_access<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+        member_email: &'a str,
+    ) -> ProvisionFuture<'a, String> {
+        Box::pin(async move {
+            let email = validated_member_email(member_email).ok_or(DriveProvisionError::Refused)?;
+            let request = self.client.post(format!("{}/files/{}/permissions", self.base_url, folder_id))
                 .query(&[
                     ("supportsAllDrives", "true"),
                     ("sendNotificationEmail", "false"),
-                    ("fields", "id"),
+                    ("fields", "id,type,role,emailAddress"),
                 ])
                 .json(&serde_json::json!({
-                    "type": "domain",
+                    "type": "user",
                     "role": "writer",
-                    "domain": domain,
+                    "emailAddress": email,
                     "allowFileDiscovery": false,
                 }));
             let response = self.send(request, access_token).await?;
             if response.status().as_u16() != 200 {
                 return Err(status_error(response.status().as_u16()));
             }
+            let permission = read_json(response).await?;
+            if permission["type"].as_str() != Some("user")
+                || permission["role"].as_str() != Some("writer")
+                || !permission["emailAddress"].as_str().is_some_and(|e| e.eq_ignore_ascii_case(&email))
+            {
+                return Err(DriveProvisionError::Provider {
+                    safe_message: "Google Drive did not confirm the requested member grant.".into(),
+                });
+            }
+            permission["id"].as_str().filter(|id| !id.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| DriveProvisionError::Provider {
+                    safe_message: "Google Drive did not return the member permission id.".into(),
+                })
+        })
+    }
+
+    fn revoke_member_access<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+        permission_id: &'a str,
+    ) -> ProvisionFuture<'a, ()> {
+        Box::pin(async move {
+            if permission_id.trim().is_empty() {
+                return Err(DriveProvisionError::Refused);
+            }
+            let request = self.client.delete(format!("{}/files/{}/permissions/{}",
+                self.base_url, folder_id, permission_id))
+                .query(&[("supportsAllDrives", "true")]);
+            let response = self.send(request, access_token).await?;
+            if response.status().as_u16() != 204 {
+                return Err(status_error(response.status().as_u16()));
+            }
             Ok(())
         })
     }
+
 }
 
 // ── Durable routing hints ─────────────────────────────────────────
@@ -462,11 +569,17 @@ const HINT_WRITE_FAILED_MESSAGE: &str =
     "Bicameral could not record Drive storage setup state on this device. Nothing was created. \
      Try again.";
 
-/// Sharing domain of an account email: the part after the last `@`.
-pub fn sharing_domain(email: &str) -> Option<String> {
-    let (_, domain) = email.rsplit_once('@')?;
-    let domain = domain.trim().to_ascii_lowercase();
-    (!domain.is_empty() && domain.contains('.')).then_some(domain)
+/// Validate an individual Google identity. Authority must also be checked
+/// against canonical Product membership by the caller before any grant.
+pub fn validated_member_email(email: &str) -> Option<String> {
+    let email = email.trim();
+    let (local, domain) = email.rsplit_once('@')?;
+    if local.is_empty() || local.chars().any(char::is_whitespace)
+        || domain.is_empty() || !domain.contains('.') || domain.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(email.to_ascii_lowercase())
 }
 
 fn ledger_folder_name(now: chrono::DateTime<chrono::Utc>) -> String {
@@ -495,25 +608,13 @@ async fn resolve_shared_drive(
         }
     }
 
-    // 2. A name match, only when it is unambiguous and usable. Listing lags
-    // creation by several seconds, so this never proves absence.
-    let matches = provisioner
-        .find_shared_drives_by_name(access_token, BICAMERAL_SHARED_DRIVE_NAME)
-        .await
-        .map_err(|error| provision_error_refusal(&error, DRIVE_REFUSED))?;
-    if let [only] = matches.as_slice() {
-        if only.name == BICAMERAL_SHARED_DRIVE_NAME && only.usable() {
-            hint.shared_drive_id = Some(only.id.clone());
-            hint.create_request_id = None;
-            // Best effort: the hint is only a shortcut for the next attempt.
-            let _ = store_hint(secrets, &account.email, &hint);
-            return Ok(only.clone());
-        }
-    }
+    // Never adopt a Shared Drive merely because its name matches. Names are
+    // not owner-bound identities; doing so could place a Product ledger in
+    // another person's Drive. Only an id persisted by this daemon may be reused.
 
     // 3. Create. The request id is durable BEFORE the call, so a retry
     // after a lost response repeats the same idempotent request.
-    let mut reused_request = hint.create_request_id.is_some();
+    let reused_request = hint.create_request_id.is_some();
     loop {
         let request_id = match hint.create_request_id.clone() {
             Some(request_id) => request_id,
@@ -543,19 +644,13 @@ async fn resolve_shared_drive(
             // An earlier attempt with this request id already created the
             // drive but its id was never recorded.
             Err(DriveProvisionError::AlreadyExists) if reused_request => {
-                if matches.is_empty() {
-                    // Not listed yet: keep the request id and let the owner
-                    // retry once Google's listing catches up.
-                    return Err(refusal(
-                        ProviderResourceState::NotReady,
-                        "Google is still finishing the Bicameral shared drive. Try again in a \
-                         minute.",
-                    ));
-                }
-                // The earlier drive cannot be told apart from other drives
-                // with the same name; start a fresh idempotent request.
-                hint.create_request_id = None;
-                reused_request = false;
+                // A lost response cannot be recovered by adopting a name match.
+                // Keep the idempotency key and fail closed for owner recovery.
+                return Err(refusal(
+                    ProviderResourceState::NotReady,
+                    "Google created the Shared Drive but did not confirm its identity. \
+                     Resolve this request before retrying; no foreign Drive is adopted.",
+                ));
             }
             Err(DriveProvisionError::Refused) => {
                 return Err(refusal(
@@ -607,12 +702,12 @@ async fn provision_and_validate(
             CANNOT_CREATE_DRIVES_MESSAGE,
         ));
     }
-    let Some(domain) = sharing_domain(&account.email) else {
+    if validated_member_email(&account.email).is_none() {
         return Err(refusal(
             ProviderResourceState::NotReady,
-            "Google Drive did not report an account email Bicameral can share with.",
+            "Google Drive did not report a valid owner identity.",
         ));
-    };
+    }
 
     let drive = resolve_shared_drive(provisioner, secrets, access_token, &account).await?;
 
@@ -627,20 +722,19 @@ async fn provision_and_validate(
             )
         })?;
 
-    // The single permission change this system makes (ARCH-0007
-    // Decision 2): the ledger folder, the owner's own domain, nothing else.
+    // The new empty folder must have limited access *before* it can hold
+    // canonical events. The OAuth owner can access it as a Drive organizer;
+    // no domain, group, public or nonmember permission is created here.
     provisioner
-        .share_folder_with_domain(access_token, &folder_id, &domain)
+        .limit_folder_access(access_token, &folder_id)
         .await
-        .map_err(|error| {
-            provision_error_refusal(
-                &error,
-                &format!(
-                    "Google Drive refused to share the ledger folder with {domain}. Your \
-                     Workspace sharing settings may block it; ask your Workspace admin."
-                ),
-            )
-        })?;
+        .map_err(|error| provision_error_refusal(&error,
+            "Google Drive refused to limit ledger-folder access to Product members."))?;
+    provisioner
+        .verify_limited_folder(access_token, &folder_id)
+        .await
+        .map_err(|error| provision_error_refusal(&error,
+            "Google Drive could not verify limited ledger-folder access."))?;
 
     let metadata = probe
         .get_file_metadata(access_token, &folder_id)
@@ -668,7 +762,10 @@ pub(crate) mod test_support {
         FindDrives(String),
         CreateDrive { name: String, request_id: String },
         CreateFolder { drive_id: String, name: String },
-        ShareDomain { folder_id: String, domain: String },
+        LimitFolder(String),
+        VerifyFolder(String),
+        GrantUser { folder_id: String, email: String },
+        RevokeUser { folder_id: String, permission_id: String },
     }
 
     /// Scripted provisioner double that records every call.
@@ -682,7 +779,10 @@ pub(crate) mod test_support {
         /// `created-drive-N` is produced.
         pub(crate) create_results: Mutex<Vec<Result<SharedDriveFacts, DriveProvisionError>>>,
         pub(crate) folder: Result<String, DriveProvisionError>,
-        pub(crate) share: Result<(), DriveProvisionError>,
+        pub(crate) limit: Result<(), DriveProvisionError>,
+        pub(crate) verify: Result<(), DriveProvisionError>,
+        pub(crate) grant: Result<String, DriveProvisionError>,
+        pub(crate) revoke: Result<(), DriveProvisionError>,
         pub(crate) calls: Mutex<Vec<Call>>,
         /// Delay inside `drives.list` and `drives.create`, so overlapping
         /// runs interleave unless something serializes them.
@@ -711,7 +811,10 @@ pub(crate) mod test_support {
                 listed: Mutex::new(Vec::new()),
                 create_results: Mutex::new(Vec::new()),
                 folder: Ok("ledger-folder-1".into()),
-                share: Ok(()),
+                limit: Ok(()),
+                verify: Ok(()),
+                grant: Ok("member-permission".into()),
+                revoke: Ok(()),
                 calls: Mutex::new(Vec::new()),
                 pause: std::time::Duration::ZERO,
                 panic_on_account: false,
@@ -820,19 +923,42 @@ pub(crate) mod test_support {
             Box::pin(async move { result })
         }
 
-        fn share_folder_with_domain<'a>(
-            &'a self,
-            _access_token: &'a str,
-            folder_id: &'a str,
-            domain: &'a str,
+        fn limit_folder_access<'a>(
+            &'a self, _access_token: &'a str, folder_id: &'a str,
         ) -> ProvisionFuture<'a, ()> {
-            self.record(Call::ShareDomain {
-                folder_id: folder_id.into(),
-                domain: domain.into(),
-            });
-            let result = self.share.clone();
+            self.record(Call::LimitFolder(folder_id.into()));
+            let result = self.limit.clone();
             Box::pin(async move { result })
         }
+
+        fn verify_limited_folder<'a>(
+            &'a self, _access_token: &'a str, folder_id: &'a str,
+        ) -> ProvisionFuture<'a, ()> {
+            self.record(Call::VerifyFolder(folder_id.into()));
+            let result = self.verify.clone();
+            Box::pin(async move { result })
+        }
+
+        fn grant_member_access<'a>(
+            &'a self, _access_token: &'a str, folder_id: &'a str, member_email: &'a str,
+        ) -> ProvisionFuture<'a, String> {
+            self.record(Call::GrantUser {
+                folder_id: folder_id.into(), email: member_email.into()
+            });
+            let result = self.grant.clone();
+            Box::pin(async move { result })
+        }
+
+        fn revoke_member_access<'a>(
+            &'a self, _access_token: &'a str, folder_id: &'a str, permission_id: &'a str,
+        ) -> ProvisionFuture<'a, ()> {
+            self.record(Call::RevokeUser {
+                folder_id: folder_id.into(), permission_id: permission_id.into(),
+            });
+            let result = self.revoke.clone();
+            Box::pin(async move { result })
+        }
+
     }
 }
 
@@ -890,11 +1016,11 @@ mod tests {
         provision_ledger_folder(provisioner, probe, secrets, "token", chrono::Utc::now()).await
     }
 
-    fn share_calls(provisioner: &ScriptedProvisioner) -> Vec<Call> {
+    fn limit_calls(provisioner: &ScriptedProvisioner) -> Vec<Call> {
         provisioner
             .calls()
             .into_iter()
-            .filter(|call| matches!(call, Call::ShareDomain { .. }))
+            .filter(|call| matches!(call, Call::LimitFolder(_)))
             .collect()
     }
 
@@ -933,14 +1059,10 @@ mod tests {
             Call::CreateFolder { drive_id, name }
                 if drive_id == "created-drive-1" && name.starts_with("Bicameral ledger ")
         )));
-        // The only permission call: the owner's domain, on the folder.
-        assert_eq!(
-            share_calls(&provisioner),
-            vec![Call::ShareDomain {
-                folder_id: "ledger-folder-1".into(),
-                domain: "example.com".into(),
-            }]
-        );
+        // Folder inheritance is disabled and verified; no domain grant.
+        assert_eq!(limit_calls(&provisioner), vec![Call::LimitFolder("ledger-folder-1".into())]);
+        assert!(calls.contains(&Call::VerifyFolder("ledger-folder-1".into())));
+        assert!(!calls.iter().any(|c| matches!(c, Call::GrantUser { .. })));
 
         // The drive id is recorded and the pending request id is cleared.
         let hint = load_hint(&secrets, ACCOUNT);
@@ -1056,7 +1178,7 @@ mod tests {
             .create_request_id
             .expect("request id is durable before the create call");
         assert_eq!(create_drive_calls(&provisioner), vec![pending.clone()]);
-        assert!(share_calls(&provisioner).is_empty());
+        assert!(limit_calls(&provisioner).is_empty());
 
         // Retry: the same request id is sent again.
         let second = run(
@@ -1106,27 +1228,25 @@ mod tests {
             load_hint(&secrets, ACCOUNT).create_request_id.as_deref(),
             Some("req-earlier")
         );
-        assert!(share_calls(&provisioner).is_empty());
+        assert!(limit_calls(&provisioner).is_empty());
     }
 
     #[tokio::test]
-    async fn single_usable_name_match_is_reused() {
+    async fn name_only_match_is_not_adopted() {
         let provisioner = ScriptedProvisioner::workspace();
         *provisioner.listed.lock().unwrap() = vec![drive("existing-drive")];
         let secrets = InMemorySecretsStore::new();
 
         let outcome = run(
             &provisioner,
-            &FolderProbe::in_drive("existing-drive"),
+            &FolderProbe::in_drive("created-drive-1"),
             &secrets,
         )
         .await;
         assert!(matches!(outcome, SelectionOutcome::Ready(_)));
-        assert!(create_drive_calls(&provisioner).is_empty());
-        assert_eq!(
-            load_hint(&secrets, ACCOUNT).shared_drive_id.as_deref(),
-            Some("existing-drive")
-        );
+        assert_eq!(create_drive_calls(&provisioner).len(), 1);
+        assert!(!provisioner.calls().iter().any(|c| matches!(c, Call::FindDrives(_))));
+        assert_eq!(load_hint(&secrets, ACCOUNT).shared_drive_id.as_deref(), Some("created-drive-1"));
     }
 
     #[tokio::test]
@@ -1161,9 +1281,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn refused_domain_share_is_not_ready() {
+    async fn refused_limited_access_is_not_ready() {
         let mut provisioner = ScriptedProvisioner::workspace();
-        provisioner.share = Err(DriveProvisionError::Refused);
+        provisioner.limit = Err(DriveProvisionError::Refused);
         let secrets = InMemorySecretsStore::new();
         let outcome = run(
             &provisioner,
@@ -1172,10 +1292,10 @@ mod tests {
         )
         .await;
         let SelectionOutcome::Failed { state, message } = outcome else {
-            panic!("a refused share must not be Ready");
+            panic!("a refused limited-access change must not be Ready");
         };
         assert_eq!(state, ProviderResourceState::ActionNeeded);
-        assert!(message.contains("example.com"));
+        assert!(message.contains("limit"));
     }
 
     #[tokio::test]
@@ -1241,14 +1361,12 @@ mod tests {
     }
 
     #[test]
-    fn sharing_domain_is_the_lowercased_email_domain() {
-        assert_eq!(
-            sharing_domain("Owner@Example.com").as_deref(),
-            Some("example.com")
-        );
-        assert_eq!(sharing_domain("no-at-sign"), None);
-        assert_eq!(sharing_domain("trailing@"), None);
-        assert_eq!(sharing_domain("user@localhost"), None);
+    fn member_email_requires_a_specific_google_identity() {
+        assert_eq!(validated_member_email("Owner@Example.com").as_deref(), Some("owner@example.com"));
+        assert_eq!(validated_member_email("no-at-sign"), None);
+        assert_eq!(validated_member_email("trailing@"), None);
+        assert_eq!(validated_member_email("user@localhost"), None);
+        assert_eq!(validated_member_email("any one@example.com"), None);
     }
 
     #[test]
@@ -1340,133 +1458,67 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn live_transport_sends_the_documented_requests() {
-        let drive_json = serde_json::json!({
-            "id": "drive-1",
-            "name": "Bicameral",
-            "capabilities": {"canAddChildren": true, "canShare": true}
-        });
+    async fn live_transport_never_grants_domain_and_checks_folder_limitation() {
         let (base, recorded) = spawn_drive_stub(vec![
-            (
-                200,
-                serde_json::json!({"user": {"emailAddress": "o@example.com"}, "canCreateDrives": true}),
-            ),
-            (200, drive_json.clone()),
-            (404, serde_json::json!({})),
-            (200, serde_json::json!({"drives": [drive_json.clone()]})),
-            (200, drive_json.clone()),
-            (409, serde_json::json!({})),
-            (200, serde_json::json!({"id": "folder-1"})),
-            (200, serde_json::json!({"id": "perm-1"})),
+            (200, serde_json::json!({"inheritedPermissionsDisabled": true})),
+            (200, serde_json::json!({
+                "id": "folder-1", "mimeType": DRIVE_FOLDER_MIME_TYPE,
+                "inheritedPermissionsDisabled": true,
+                "capabilities": {"canListChildren": true}
+            })),
+            (200, serde_json::json!({
+                "id": "permission-1", "type": "user", "role": "writer",
+                "emailAddress": "member@example.com"
+            })),
+            (204, serde_json::json!({})),
             (403, serde_json::json!({})),
-        ])
-        .await;
+        ]).await;
         let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
-
-        let account = live.account("tok").await.unwrap();
-        assert_eq!(account.email, "o@example.com");
-        assert!(account.can_create_drives);
+        live.limit_folder_access("token", "folder-1").await.unwrap();
+        live.verify_limited_folder("token", "folder-1").await.unwrap();
+        let id = live.grant_member_access("token", "folder-1", "member@example.com").await.unwrap();
+        assert_eq!(id, "permission-1");
+        live.revoke_member_access("token", "folder-1", &id).await.unwrap();
         assert_eq!(
-            live.get_shared_drive("tok", "drive-1").await.unwrap(),
-            Some(drive("drive-1"))
-        );
-        assert_eq!(live.get_shared_drive("tok", "gone").await.unwrap(), None);
-        assert_eq!(
-            live.find_shared_drives_by_name("tok", "Bicameral")
-                .await
-                .unwrap(),
-            vec![drive("drive-1")]
-        );
-        assert_eq!(
-            live.create_shared_drive("tok", "Bicameral", "req-1")
-                .await
-                .unwrap(),
-            drive("drive-1")
-        );
-        assert_eq!(
-            live.create_shared_drive("tok", "Bicameral", "req-1").await,
-            Err(DriveProvisionError::AlreadyExists)
-        );
-        assert_eq!(
-            live.create_folder("tok", "drive-1", "Bicameral ledger x")
-                .await
-                .unwrap(),
-            "folder-1"
-        );
-        live.share_folder_with_domain("tok", "folder-1", "example.com")
-            .await
-            .unwrap();
-        assert_eq!(
-            live.share_folder_with_domain("tok", "folder-1", "example.com")
-                .await,
+            live.limit_folder_access("token", "other-folder").await,
             Err(DriveProvisionError::Refused)
         );
 
-        let recorded = recorded.lock().unwrap().clone();
-        assert!(recorded
-            .iter()
-            .all(|request| request.authorization == "Bearer tok"));
+        let calls = recorded.lock().unwrap().clone();
+        assert_eq!(calls.len(), 5);
+        assert!(calls.iter().all(|c| c.authorization == "Bearer token"));
+        assert_eq!((calls[0].method.as_str(), calls[0].path.as_str()),
+            ("PATCH", "/drive/v3/files/folder-1"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[0].body).unwrap(),
+            serde_json::json!({"inheritedPermissionsDisabled": true})
+        );
+        assert_eq!((calls[1].method.as_str(), calls[1].path.as_str()),
+            ("GET", "/drive/v3/files/folder-1"));
+        assert_eq!(query_pairs(&calls[1].query)["supportsAllDrives"], "true");
+        assert_eq!((calls[2].method.as_str(), calls[2].path.as_str()),
+            ("POST", "/drive/v3/files/folder-1/permissions"));
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&calls[2].body).unwrap(),
+            serde_json::json!({
+                "type": "user", "role": "writer", "emailAddress": "member@example.com",
+                "allowFileDiscovery": false
+            })
+        );
+        assert_eq!((calls[3].method.as_str(), calls[3].path.as_str()),
+            ("DELETE", "/drive/v3/files/folder-1/permissions/permission-1"));
+        assert!(!calls.iter().any(|c| c.body.contains("\"type\":\"domain\"")));
+    }
 
-        // about
-        assert_eq!(
-            (recorded[0].method.as_str(), recorded[0].path.as_str()),
-            ("GET", "/drive/v3/about")
-        );
-        assert_eq!(
-            query_pairs(&recorded[0].query)["fields"],
-            "user(emailAddress),canCreateDrives"
-        );
-        // drives.get
-        assert_eq!(
-            (recorded[1].method.as_str(), recorded[1].path.as_str()),
-            ("GET", "/drive/v3/drives/drive-1")
-        );
-        // drives.list by exact name
-        assert_eq!(
-            (recorded[3].method.as_str(), recorded[3].path.as_str()),
-            ("GET", "/drive/v3/drives")
-        );
-        assert_eq!(query_pairs(&recorded[3].query)["q"], "name = 'Bicameral'");
-        // drives.create
-        assert_eq!(
-            (recorded[4].method.as_str(), recorded[4].path.as_str()),
-            ("POST", "/drive/v3/drives")
-        );
-        assert_eq!(query_pairs(&recorded[4].query)["requestId"], "req-1");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&recorded[4].body).unwrap(),
-            serde_json::json!({"name": "Bicameral"})
-        );
-        // files.create for the folder
-        assert_eq!(
-            (recorded[6].method.as_str(), recorded[6].path.as_str()),
-            ("POST", "/drive/v3/files")
-        );
-        assert_eq!(query_pairs(&recorded[6].query)["supportsAllDrives"], "true");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&recorded[6].body).unwrap(),
-            serde_json::json!({
-                "name": "Bicameral ledger x",
-                "mimeType": DRIVE_FOLDER_MIME_TYPE,
-                "parents": ["drive-1"],
-            })
-        );
-        // permissions.create: the domain, on the folder, no discovery.
-        assert_eq!(
-            (recorded[7].method.as_str(), recorded[7].path.as_str()),
-            ("POST", "/drive/v3/files/folder-1/permissions")
-        );
-        let share_query = query_pairs(&recorded[7].query);
-        assert_eq!(share_query["supportsAllDrives"], "true");
-        assert_eq!(share_query["sendNotificationEmail"], "false");
-        assert_eq!(
-            serde_json::from_str::<serde_json::Value>(&recorded[7].body).unwrap(),
-            serde_json::json!({
-                "type": "domain",
-                "role": "writer",
-                "domain": "example.com",
-                "allowFileDiscovery": false,
-            })
-        );
+    #[tokio::test]
+    async fn limited_folder_must_verify_before_ready() {
+        let mut provisioner = ScriptedProvisioner::workspace();
+        provisioner.verify = Err(DriveProvisionError::Provider {
+            safe_message: "Google Drive did not confirm limited ledger-folder access.".into(),
+        });
+        let outcome = run(&provisioner, &FolderProbe::in_drive("created-drive-1"),
+            &InMemorySecretsStore::new()).await;
+        assert!(matches!(outcome, SelectionOutcome::Failed { state: ProviderResourceState::NotReady, .. }));
+        assert_eq!(limit_calls(&provisioner), vec![Call::LimitFolder("ledger-folder-1".into())]);
     }
 }
