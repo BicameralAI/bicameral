@@ -269,40 +269,66 @@ impl EventStoreAdapter for DriveApiAdapter {
             .transport
             .list_children(&self.folder_id)
             .map_err(map_transport_error)?;
+        // `list_children` returns only objects carrying the daemon's
+        // canonical-event marker (see the transport contract). Every such
+        // object must therefore be exactly one well-formed event stored
+        // under its own `<event id>.json` name. Anything else is corrupt or
+        // substituted canonical history and fails replay closed instead of
+        // being skipped. Atomic batches are not written on this substrate.
+        //
+        // These checks detect malformed, renamed, duplicated and
+        // substituted objects. They do NOT authenticate event authors or
+        // detect a well-formed forged event, an edited payload re-serialized
+        // under the same id, or a deleted event: that requires the signed,
+        // checkpointed history tracked in #106.
         let mut entries = Vec::new();
-        let mut skipped = 0usize;
+        let mut seen_ids = BTreeSet::new();
+        let mut seen_file_ids = BTreeSet::new();
 
         for object in objects {
-            if !object.name.ends_with(".json") || object.name.starts_with(".tmp-") {
-                continue;
+            if !seen_file_ids.insert(object.file_id.clone()) {
+                return Err(EventStoreError::Conflict {
+                    reason: "provider listed the same canonical object twice".to_string(),
+                });
             }
+            let Some(stem) = object.name.strip_suffix(".json") else {
+                return Err(EventStoreError::Conflict {
+                    reason: "canonical event object has an unexpected name".to_string(),
+                });
+            };
+            let Ok(expected_id) = uuid::Uuid::parse_str(stem) else {
+                return Err(EventStoreError::Conflict {
+                    reason: "canonical event object has an unexpected name".to_string(),
+                });
+            };
 
             let bytes = self
                 .transport
                 .download_file(&object.file_id)
                 .map_err(map_transport_error)?;
 
-            if let Ok(batch) = serde_json::from_slice::<AtomicEventBatchV1>(&bytes) {
-                batch.validate()?;
-                entries.extend(batch.entries);
-                continue;
+            if serde_json::from_slice::<AtomicEventBatchV1>(&bytes).is_ok() {
+                return Err(EventStoreError::Conflict {
+                    reason: "atomic batches are not canonical on the Google Drive API substrate"
+                        .to_string(),
+                });
             }
-
-            match serde_json::from_slice::<EventStoreEntry>(&bytes) {
-                Ok(entry) => entries.push(entry),
-                Err(error) => {
-                    tracing::warn!(
-                        provider_file_id = %object.file_id,
-                        error = %error,
-                        "Skipping non-event JSON provider object during replay"
-                    );
-                    skipped += 1;
+            let entry = serde_json::from_slice::<EventStoreEntry>(&bytes).map_err(|error| {
+                EventStoreError::Serialization {
+                    reason: format!("canonical event object is not a valid event: {error}"),
                 }
+            })?;
+            if entry.id != expected_id {
+                return Err(EventStoreError::Conflict {
+                    reason: "canonical event payload does not match its object name".to_string(),
+                });
             }
-        }
-
-        if skipped > 0 {
-            tracing::info!(skipped, "Skipped non-event provider objects during replay");
+            if !seen_ids.insert(entry.id) {
+                return Err(EventStoreError::Conflict {
+                    reason: format!("duplicate canonical event {}", entry.id),
+                });
+            }
+            entries.push(entry);
         }
 
         entries.sort_by(|left, right| {
@@ -647,7 +673,10 @@ mod tests {
     }
 
     #[test]
-    fn replay_skips_non_event_json_and_orders_deterministically() {
+    fn replay_orders_canonical_events_deterministically() {
+        // The fake transport models the production contract: `list_children`
+        // returns only marker-bearing canonical objects. Unrelated files are
+        // filtered by the transport (see `objects_from_files` tests).
         let transport = Arc::new(FakeDriveTransport::default());
         let earlier = event("00000000-0000-0000-0000-000000000010", 1);
         let later = event("00000000-0000-0000-0000-000000000009", 2);
@@ -661,14 +690,93 @@ mod tests {
             &format!("{}.json", earlier.id),
             serialize_event(&earlier).unwrap(),
         );
-        transport.insert_named("notes", "notes.json", br#"{"not":"an event"}"#.to_vec());
-        transport.insert_named("text", "readme.txt", b"ignore me".to_vec());
         let adapter = DriveApiAdapter::new("folder-alpha", transport).unwrap();
 
         let replayed = adapter.replay().unwrap();
         assert_eq!(replayed.len(), 2);
         assert_eq!(replayed[0].id, earlier.id);
         assert_eq!(replayed[1].id, later.id);
+    }
+
+    fn replay_with(
+        objects: &[(&str, &str, Vec<u8>)],
+    ) -> Result<Vec<EventStoreEntry>, EventStoreError> {
+        let transport = Arc::new(FakeDriveTransport::default());
+        for (file_id, name, body) in objects {
+            transport.insert_named(file_id, name, body.clone());
+        }
+        DriveApiAdapter::new("folder-alpha", transport)
+            .unwrap()
+            .replay()
+    }
+
+    #[test]
+    fn replay_fails_closed_on_corrupt_renamed_or_substituted_canonical_objects() {
+        let good = event("00000000-0000-0000-0000-000000000021", 1);
+        let other = event("00000000-0000-0000-0000-000000000022", 2);
+        let good_name = format!("{}.json", good.id);
+        let cases: Vec<(&str, Vec<(&str, String, Vec<u8>)>)> = vec![
+            (
+                "corrupt marked event",
+                vec![("a", good_name.clone(), br#"{"not":"an event"}"#.to_vec())],
+            ),
+            (
+                "truncated marked event",
+                vec![("a", good_name.clone(), b"{\"id\":".to_vec())],
+            ),
+            (
+                "payload under another event's name",
+                vec![("a", good_name.clone(), serialize_event(&other).unwrap())],
+            ),
+            (
+                "non-event object name",
+                vec![("a", "notes.json".into(), serialize_event(&good).unwrap())],
+            ),
+            (
+                "non-json object name",
+                vec![("a", good.id.to_string(), serialize_event(&good).unwrap())],
+            ),
+        ];
+        for (label, objects) in cases {
+            let objects: Vec<(&str, &str, Vec<u8>)> = objects
+                .iter()
+                .map(|(id, name, body)| (*id, name.as_str(), body.clone()))
+                .collect();
+            assert!(replay_with(&objects).is_err(), "{label}");
+        }
+    }
+
+    #[test]
+    fn replay_rejects_duplicate_event_ids_across_objects() {
+        let entry = event("00000000-0000-0000-0000-000000000023", 3);
+        let name = format!("{}.json", entry.id);
+        let bytes = serialize_event(&entry).unwrap();
+        let error = replay_with(&[("a", &name, bytes.clone()), ("b", &name, bytes)]).unwrap_err();
+        assert!(
+            matches!(error, EventStoreError::Conflict { .. }),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn replay_rejects_atomic_batches_on_the_drive_api_substrate() {
+        let entry = event("00000000-0000-0000-0000-000000000024", 4);
+        let batch = AtomicEventBatchV1::new(Uuid::new_v4(), vec![entry.clone()]).unwrap();
+        let bytes = serde_json::to_vec(&batch).unwrap();
+        assert!(replay_with(&[("a", &format!("{}.json", entry.id), bytes)]).is_err());
+    }
+
+    #[test]
+    fn replay_detects_a_tampered_payload_only_when_it_breaks_identity() {
+        // An authorized writer can re-serialize an edited payload under the
+        // same id; structural replay accepts it. Detecting that requires the
+        // signed, checkpointed history tracked in #106. This test pins the
+        // current limit so it is not mistaken for integrity protection.
+        let mut entry = event("00000000-0000-0000-0000-000000000025", 5);
+        let name = format!("{}.json", entry.id);
+        entry.payload = serde_json::json!({"product_id": "tampered"});
+        let replayed = replay_with(&[("a", &name, serialize_event(&entry).unwrap())]).unwrap();
+        assert_eq!(replayed[0].payload["product_id"], "tampered");
     }
 
     #[test]

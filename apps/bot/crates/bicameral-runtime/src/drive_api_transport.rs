@@ -376,43 +376,109 @@ impl HttpDriveApiTransport {
         })
     }
 
-    fn objects_from_files(value: &serde_json::Value) -> Vec<DriveRemoteObject> {
-        value["files"]
+    /// Canonical event objects on one listing page.
+    ///
+    /// Fail closed on anything that could make a partial or forged listing
+    /// look complete: a missing or malformed `files` array, a file entry
+    /// that is not an object, and a marked file whose id or name is blank
+    /// or whose marker does not equal its name (the daemon always writes
+    /// `marker == name`). Unmarked files are unrelated and are skipped.
+    fn objects_from_files(
+        value: &serde_json::Value,
+    ) -> Result<Vec<DriveRemoteObject>, DriveTransportError> {
+        let files = value["files"]
             .as_array()
-            .map(|files| {
-                files
-                    .iter()
-                    // Drive v3 has no key-only `appProperties has { key=... }`
-                    // filter (it 400s "Invalid Value"), so canonical events are
-                    // discriminated client-side by the marker appProperty the
-                    // daemon itself wrote on create.
-                    .filter(|file| {
-                        file["appProperties"]
-                            .get(CANONICAL_EVENT_MARKER_KEY)
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|value| !value.is_empty())
-                    })
-                    .map(|file| DriveRemoteObject {
-                        file_id: file["id"].as_str().unwrap_or_default().to_string(),
-                        name: file["name"].as_str().unwrap_or_default().to_string(),
-                        version: file["headRevisionId"]
-                            .as_str()
-                            .or_else(|| file["version"].as_str())
-                            .map(String::from),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .ok_or_else(|| invalid("Google Drive did not return a readable file listing."))?;
+        let mut objects = Vec::new();
+        for file in files {
+            if !file.is_object() {
+                return Err(invalid(
+                    "Google Drive returned a malformed file listing entry.",
+                ));
+            }
+            // Drive v3 has no key-only `appProperties has { key=... }`
+            // filter (it 400s "Invalid Value"), so canonical events are
+            // discriminated client-side by the marker appProperty the
+            // daemon itself wrote on create.
+            let marker = match file["appProperties"].get(CANONICAL_EVENT_MARKER_KEY) {
+                None => continue,
+                Some(serde_json::Value::String(marker)) if !marker.is_empty() => marker,
+                Some(_) => {
+                    return Err(invalid(
+                        "A canonical event object carries a malformed marker.",
+                    ))
+                }
+            };
+            let file_id = file["id"].as_str().unwrap_or_default();
+            let name = file["name"].as_str().unwrap_or_default();
+            if file_id.trim().is_empty() || name.trim().is_empty() {
+                return Err(invalid(
+                    "A canonical event object is missing its provider id or name.",
+                ));
+            }
+            if marker != name {
+                return Err(DriveTransportError::new(
+                    DriveTransportErrorKind::Conflict,
+                    "A canonical event object's marker does not match its name.",
+                ));
+            }
+            objects.push(DriveRemoteObject {
+                file_id: file_id.to_string(),
+                name: name.to_string(),
+                version: file["headRevisionId"]
+                    .as_str()
+                    .or_else(|| file["version"].as_str())
+                    .map(String::from),
+            });
+        }
+        Ok(objects)
+    }
+
+    /// Interpret `nextPageToken`: only an absent token ends the listing. A
+    /// present non-string or empty token, or one already seen, fails closed.
+    fn next_page_token(
+        page: &serde_json::Value,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, DriveTransportError> {
+        match page.get("nextPageToken") {
+            None => Ok(None),
+            Some(serde_json::Value::String(token)) if !token.is_empty() => {
+                if seen.insert(token.clone()) {
+                    Ok(Some(token.clone()))
+                } else {
+                    Err(invalid("Google Drive repeated a file listing page."))
+                }
+            }
+            Some(_) => Err(invalid("Google Drive returned a malformed page token.")),
+        }
+    }
+
+    /// One listing page: its canonical objects and the next page token.
+    /// Google documents `incompleteSearch` for results that may omit
+    /// matching files; a possibly partial listing is never accepted.
+    fn listing_page(
+        page: &serde_json::Value,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(Vec<DriveRemoteObject>, Option<String>), DriveTransportError> {
+        match page.get("incompleteSearch") {
+            None | Some(serde_json::Value::Bool(false)) => {}
+            Some(_) => return Err(invalid("Google Drive reported an incomplete file listing.")),
+        }
+        let objects = Self::objects_from_files(page)?;
+        let next = Self::next_page_token(page, seen)?;
+        Ok((objects, next))
     }
 
     fn list_with_query(&self, query: &str) -> Result<Vec<DriveRemoteObject>, DriveTransportError> {
         let access_token = self.token_provider.access_token()?;
         let mut objects = Vec::new();
         let mut page_token: Option<String> = None;
-        loop {
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        for _ in 0..LISTING_PAGE_BUDGET {
             let mut url = format!(
                 "{}/drive/v3/files?q={}&supportsAllDrives=true&includeItemsFromAllDrives=true\
-                 &fields=nextPageToken,files(id,name,headRevisionId,appProperties)&pageSize=1000",
+                 &fields=nextPageToken,incompleteSearch,files(id,name,headRevisionId,appProperties)\
+                 &pageSize=1000",
                 self.api_base,
                 urlencode(query),
             );
@@ -420,13 +486,16 @@ impl HttpDriveApiTransport {
                 url.push_str(&format!("&pageToken={}", urlencode(token)));
             }
             let json = self.get_json(url, access_token.clone())?;
-            objects.extend(Self::objects_from_files(&json));
-            match json["nextPageToken"].as_str() {
-                Some(token) if !token.is_empty() => page_token = Some(token.to_string()),
-                _ => break,
+            let (page, next) = Self::listing_page(&json, &mut seen_tokens)?;
+            objects.extend(page);
+            match next {
+                Some(token) => page_token = Some(token),
+                None => return Ok(objects),
             }
         }
-        Ok(objects)
+        Err(invalid(
+            "Google Drive file listing exceeded the page safety limit.",
+        ))
     }
 }
 
@@ -564,12 +633,17 @@ impl DriveApiTransport for HttpDriveApiTransport {
             self.api_base, folder_id
         );
         let json = self.get_json(url, access_token.clone())?;
+        if json["id"].as_str() != Some(folder_id) {
+            return Err(invalid(
+                "Google Drive returned metadata for a different event-store resource.",
+            ));
+        }
         if json["mimeType"].as_str() != Some("application/vnd.google-apps.folder") {
             return Err(invalid(
                 "The configured event-store resource is not a folder.",
             ));
         }
-        if json["trashed"].as_bool() == Some(true) {
+        if json["trashed"].as_bool() != Some(false) {
             return Err(DriveTransportError::new(
                 DriveTransportErrorKind::NotFound,
                 "The configured event-store folder is in the trash.",
@@ -606,6 +680,10 @@ impl DriveApiTransport for HttpDriveApiTransport {
         Ok(())
     }
 }
+
+/// Upper bound on listing pages read for one replay or discovery query
+/// (1000 items per page).
+const LISTING_PAGE_BUDGET: usize = 1_000;
 
 /// Compose the production Drive event store from validated authority.
 ///
@@ -824,12 +902,82 @@ mod http_transport_tests {
                     "appProperties": { CANONICAL_EVENT_MARKER_KEY: "00000000-0000-0000-0000-000000000001.json" }
                 },
                 { "id": "other", "name": "notes.json" },
-                { "id": "empty-marker", "name": "x.json", "appProperties": { CANONICAL_EVENT_MARKER_KEY: "" } }
+                { "id": "other-props", "name": "y.json", "appProperties": { "unrelated": "1" } }
             ]
         });
-        let objects = HttpDriveApiTransport::objects_from_files(&value);
+        let objects = HttpDriveApiTransport::objects_from_files(&value).unwrap();
         assert_eq!(objects.len(), 1);
         assert_eq!(objects[0].file_id, "evt-1");
+    }
+
+    const EVENT_NAME: &str = "00000000-0000-0000-0000-000000000001.json";
+
+    fn marked(id: &str, name: &str, marker: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": name,
+            "appProperties": { CANONICAL_EVENT_MARKER_KEY: marker }
+        })
+    }
+
+    #[test]
+    fn malformed_listings_fail_closed_instead_of_looking_empty() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"files": null}),
+            serde_json::json!({"files": {"id": "x"}}),
+            serde_json::json!({"files": ["not-an-object"]}),
+            serde_json::json!({"files": [marked("evt", EVENT_NAME, serde_json::json!(""))]}),
+            serde_json::json!({"files": [marked("evt", EVENT_NAME, serde_json::json!(1))]}),
+            serde_json::json!({"files": [marked("", EVENT_NAME, serde_json::json!(EVENT_NAME))]}),
+            serde_json::json!({"files": [marked("evt", "", serde_json::json!(""))]}),
+            // A canonical object renamed (or a marker copied onto another file).
+            serde_json::json!({"files": [marked("evt", "renamed.json", serde_json::json!(EVENT_NAME))]}),
+        ] {
+            assert!(
+                HttpDriveApiTransport::objects_from_files(&value).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn listing_pages_reject_incomplete_malformed_or_cyclic_pagination() {
+        let ok_files =
+            serde_json::json!([marked("evt", EVENT_NAME, serde_json::json!(EVENT_NAME))]);
+        let mut seen = std::collections::BTreeSet::new();
+        // Complete last page.
+        let (objects, next) = HttpDriveApiTransport::listing_page(
+            &serde_json::json!({"files": ok_files, "incompleteSearch": false}),
+            &mut seen,
+        )
+        .unwrap();
+        assert_eq!((objects.len(), next), (1, None));
+        // A valid token is followed even past an empty page.
+        let (objects, next) = HttpDriveApiTransport::listing_page(
+            &serde_json::json!({"files": [], "nextPageToken": "p2"}),
+            &mut seen,
+        )
+        .unwrap();
+        assert_eq!((objects.len(), next.as_deref()), (0, Some("p2")));
+        // Repeating it is a cycle.
+        assert!(HttpDriveApiTransport::listing_page(
+            &serde_json::json!({"files": [], "nextPageToken": "p2"}),
+            &mut seen,
+        )
+        .is_err());
+        for page in [
+            serde_json::json!({"files": ok_files, "incompleteSearch": true}),
+            serde_json::json!({"files": ok_files, "incompleteSearch": "false"}),
+            serde_json::json!({"files": ok_files, "nextPageToken": 3}),
+            serde_json::json!({"files": ok_files, "nextPageToken": ""}),
+            serde_json::json!({"files": ok_files, "nextPageToken": null}),
+        ] {
+            assert!(
+                HttpDriveApiTransport::listing_page(&page, &mut std::collections::BTreeSet::new())
+                    .is_err(),
+                "{page}"
+            );
+        }
     }
 
     #[test]

@@ -527,6 +527,7 @@ fn restart_health_operation_refreshes_envelope_then_performs_drive_io() {
                 serde_json::json!({
                     "id": "folder-registered",
                     "mimeType": "application/vnd.google-apps.folder",
+                    "trashed": false,
                     "capabilities": {"canAddChildren": true}
                 })
                 .to_string()
@@ -965,12 +966,29 @@ fn probe_folder_fails_closed() {
         (
             serde_json::json!({"id": "folder-1",
                                "mimeType": "application/vnd.google-apps.folder",
+                               "trashed": false,
                                "capabilities": {"canAddChildren": false}}),
             Some(DriveTransportErrorKind::Authentication),
         ),
         (
+            // Trashed state must be stated explicitly, not assumed.
             serde_json::json!({"id": "folder-1",
                                "mimeType": "application/vnd.google-apps.folder",
+                               "capabilities": {"canAddChildren": true}}),
+            Some(DriveTransportErrorKind::NotFound),
+        ),
+        (
+            // Metadata for a different resource is never accepted.
+            serde_json::json!({"id": "folder-2",
+                               "mimeType": "application/vnd.google-apps.folder",
+                               "trashed": false,
+                               "capabilities": {"canAddChildren": true}}),
+            Some(DriveTransportErrorKind::InvalidResponse),
+        ),
+        (
+            serde_json::json!({"id": "folder-1",
+                               "mimeType": "application/vnd.google-apps.folder",
+                               "trashed": false,
                                "capabilities": {"canAddChildren": true}}),
             None,
         ),
