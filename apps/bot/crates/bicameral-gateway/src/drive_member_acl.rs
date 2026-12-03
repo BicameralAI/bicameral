@@ -120,10 +120,15 @@ fn journal_error(message: &str) -> AclReconcileError {
 fn load_journals(
     secrets: &dyn bicameral_config::SecretsStore,
 ) -> Result<Journals, AclReconcileError> {
-    let Some(raw) = secrets.read_secret(
-        bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID,
-        DRIVE_MEMBER_ACL_JOURNAL_KEY,
-    ) else {
+    // Only an explicitly absent record is an empty journal; an unreadable
+    // store must not be mistaken for "no recorded intents".
+    let Some(raw) = secrets
+        .read_secret_checked(
+            bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID,
+            DRIVE_MEMBER_ACL_JOURNAL_KEY,
+        )
+        .map_err(|_| journal_error("The Drive member-access journal could not be read."))?
+    else {
         return Ok(Journals::new());
     };
     let journals: Journals = serde_json::from_str(&raw)
@@ -1131,8 +1136,12 @@ mod tests {
     }
 
     impl SecretsStore for FailingAfter {
-        fn read_secret(&self, s: &str, k: &str) -> Option<String> {
-            self.inner.read_secret(s, k)
+        fn read_secret_checked(
+            &self,
+            s: &str,
+            k: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            self.inner.read_secret_checked(s, k)
         }
         fn write_secret(&self, s: &str, k: &str, v: &str) -> anyhow::Result<()> {
             if self.writes.fetch_add(1, Ordering::SeqCst) >= self.ok_writes {

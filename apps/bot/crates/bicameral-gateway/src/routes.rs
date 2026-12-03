@@ -11310,8 +11310,12 @@ mod tests {
     struct FailingSecretsStore;
 
     impl bicameral_config::SecretsStore for FailingSecretsStore {
-        fn read_secret(&self, _source_id: &str, _key: &str) -> Option<String> {
-            None
+        fn read_secret_checked(
+            &self,
+            _source_id: &str,
+            _key: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            Ok(None)
         }
         fn write_secret(&self, _source_id: &str, _key: &str, _value: &str) -> anyhow::Result<()> {
             Err(anyhow::anyhow!("simulated keyring unavailable"))

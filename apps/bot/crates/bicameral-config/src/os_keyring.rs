@@ -13,7 +13,7 @@
 //! that need volatile storage for deterministic tests must inject
 //! [`crate::InMemorySecretsStore`] explicitly.
 
-use crate::connections::SecretsStore;
+use crate::connections::{SecretReadError, SecretsStore};
 use keyring::Entry;
 
 /// Service-name prefix for all Bicameral-owned credentials.
@@ -48,24 +48,18 @@ impl OsKeyringSecretsStore {
 }
 
 impl SecretsStore for OsKeyringSecretsStore {
-    fn read_secret(&self, source_id: &str, key: &str) -> Option<String> {
-        let entry = match Self::entry(source_id, key) {
-            Ok(entry) => entry,
-            Err(error) => {
-                tracing::warn!(source_id, key, error = %error, "OS keyring entry unavailable");
-                return None;
+    fn read_secret_checked(
+        &self,
+        source_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, SecretReadError> {
+        let entry = Self::entry(source_id, key).map_err(|error| {
+            tracing::warn!(source_id, key, error = %error, "OS keyring entry unavailable");
+            SecretReadError {
+                message: format!("OS keyring entry for {source_id}/{key} unavailable"),
             }
-        };
-        match entry.get_password() {
-            Ok(value) => Some(value),
-            Err(keyring::Error::NoEntry) => None,
-            Err(error) => {
-                // Keyring-layer errors describe the platform operation and
-                // never contain the stored value.
-                tracing::warn!(source_id, key, error = %error, "OS keyring read failed");
-                None
-            }
-        }
+        })?;
+        classify_keyring_read(entry.get_password(), source_id, key)
     }
 
     fn write_secret(&self, source_id: &str, key: &str, value: &str) -> anyhow::Result<()> {
@@ -90,9 +84,51 @@ impl SecretsStore for OsKeyringSecretsStore {
     }
 }
 
+/// Map a keyring read to the checked-read contract: only an explicit
+/// `NoEntry` is an absent record; every other error is inaccessible.
+fn classify_keyring_read(
+    result: keyring::Result<String>,
+    source_id: &str,
+    key: &str,
+) -> Result<Option<String>, SecretReadError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => {
+            // Keyring-layer errors describe the platform operation and
+            // never contain the stored value.
+            tracing::warn!(source_id, key, error = %error, "OS keyring read failed");
+            Err(SecretReadError {
+                message: format!("OS keyring read for {source_id}/{key} failed"),
+            })
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_no_entry_is_an_absent_record() {
+        assert_eq!(
+            classify_keyring_read(Ok("v".into()), "s", "k"),
+            Ok(Some("v".into()))
+        );
+        assert_eq!(
+            classify_keyring_read(Err(keyring::Error::NoEntry), "s", "k"),
+            Ok(None)
+        );
+        for error in [
+            keyring::Error::NoStorageAccess(Box::new(std::io::Error::other("locked"))),
+            keyring::Error::PlatformFailure(Box::new(std::io::Error::other("dbus"))),
+            keyring::Error::Ambiguous(Vec::new()),
+        ] {
+            let result = classify_keyring_read(Err(error), "s", "k");
+            assert!(result.is_err(), "{result:?}");
+            assert!(!result.unwrap_err().message.contains("locked"));
+        }
+    }
 
     #[test]
     fn keyring_location_is_deterministic_and_collision_free() {

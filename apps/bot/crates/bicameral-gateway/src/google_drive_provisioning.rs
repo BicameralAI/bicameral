@@ -909,6 +909,9 @@ impl DriveStorageHint {
 /// Why the durable provisioning hints could not be used.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DriveHintError {
+    /// The secrets store could not be read. Distinct from an absent record:
+    /// treating it as "no state yet" could discard a pending request id.
+    Inaccessible,
     /// A stored value exists but does not parse or is internally
     /// inconsistent. It is never silently treated as empty, because that
     /// would discard a pending request id and could create a second drive.
@@ -925,13 +928,15 @@ type DriveStorageHints = BTreeMap<String, DriveStorageHint>;
 fn load_hints(
     secrets: &dyn bicameral_config::SecretsStore,
 ) -> Result<DriveStorageHints, DriveHintError> {
-    // Residual limitation: `SecretsStore::read_secret` reports an absent and
-    // an unavailable store the same way. Every write is therefore read back,
-    // so a write that lands on an unavailable read path is detected.
-    let Some(raw) = secrets.read_secret(
-        bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID,
-        DRIVE_STORAGE_HINTS_KEY,
-    ) else {
+    // Only an explicitly absent record means "no setup state yet"; an
+    // unreadable store fails closed. Every write is also read back.
+    let Some(raw) = secrets
+        .read_secret_checked(
+            bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID,
+            DRIVE_STORAGE_HINTS_KEY,
+        )
+        .map_err(|_| DriveHintError::Inaccessible)?
+    else {
         return Ok(DriveStorageHints::new());
     };
     let hints: DriveStorageHints =
@@ -1021,6 +1026,11 @@ fn hint_refusal(error: DriveHintError) -> Refusal {
             ProviderResourceState::ActionNeeded,
             "Bicameral's recorded Drive storage setup state on this device is unreadable. \
              Nothing was created. Resolve the stored setup state before retrying.",
+        ),
+        DriveHintError::Inaccessible => refusal(
+            ProviderResourceState::NotReady,
+            "Bicameral could not read its recorded Drive storage setup state on this device. \
+             Nothing was created. Unlock or repair the device credential store, then retry.",
         ),
         DriveHintError::WriteFailed | DriveHintError::ReadbackMismatch => {
             refusal(ProviderResourceState::NotReady, HINT_WRITE_FAILED_MESSAGE)
@@ -2129,8 +2139,12 @@ mod tests {
     /// Store whose writes fail: the request id cannot be made durable.
     struct ReadOnlyStore;
     impl SecretsStore for ReadOnlyStore {
-        fn read_secret(&self, _s: &str, _k: &str) -> Option<String> {
-            None
+        fn read_secret_checked(
+            &self,
+            _s: &str,
+            _k: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            Ok(None)
         }
         fn write_secret(&self, _s: &str, _k: &str, _v: &str) -> anyhow::Result<()> {
             anyhow::bail!("write refused")
@@ -2526,8 +2540,12 @@ mod tests {
     }
 
     impl SecretsStore for FaultyStore {
-        fn read_secret(&self, source_id: &str, key: &str) -> Option<String> {
-            self.inner.read_secret(source_id, key)
+        fn read_secret_checked(
+            &self,
+            source_id: &str,
+            key: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            self.inner.read_secret_checked(source_id, key)
         }
         fn write_secret(&self, source_id: &str, key: &str, value: &str) -> anyhow::Result<()> {
             let index = self
@@ -2654,6 +2672,127 @@ mod tests {
             .unwrap()
             .create_request_id
             .is_some());
+    }
+
+    /// Store whose checked reads fail for selected read indexes, modelling
+    /// a locked or erroring OS keyring (distinct from an absent record).
+    struct FlakyReadStore {
+        inner: InMemorySecretsStore,
+        reads: std::sync::atomic::AtomicUsize,
+        fail_reads: Vec<usize>,
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl FlakyReadStore {
+        fn failing(fail_reads: Vec<usize>) -> Self {
+            Self {
+                inner: InMemorySecretsStore::new(),
+                reads: Default::default(),
+                fail_reads,
+                writes: Default::default(),
+            }
+        }
+    }
+
+    impl SecretsStore for FlakyReadStore {
+        fn read_secret_checked(
+            &self,
+            source_id: &str,
+            key: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            let index = self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.fail_reads.contains(&index) {
+                return Err(bicameral_config::SecretReadError {
+                    message: "injected keyring read failure".into(),
+                });
+            }
+            self.inner.read_secret_checked(source_id, key)
+        }
+        fn write_secret(&self, source_id: &str, key: &str, value: &str) -> anyhow::Result<()> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.write_secret(source_id, key, value)
+        }
+        fn delete_secret(&self, source_id: &str, key: &str) -> anyhow::Result<()> {
+            self.inner.delete_secret(source_id, key)
+        }
+    }
+
+    #[tokio::test]
+    async fn inaccessible_hint_store_is_not_mistaken_for_absent_state() {
+        // Absent record: a fresh account proceeds to create.
+        let absent = InMemorySecretsStore::new();
+        let provisioner = ScriptedProvisioner::workspace();
+        run(&provisioner, &FolderProbe::in_drive("x"), &absent).await;
+        assert_eq!(create_drive_calls(&provisioner).len(), 1);
+
+        // Inaccessible store: nothing is created and nothing is written.
+        let store = FlakyReadStore::failing(vec![0]);
+        store.inner.write_secret(
+            bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID,
+            DRIVE_STORAGE_HINTS_KEY,
+            r#"{"owner@example.com":{"create_request_id":"req-pending","create_requested_at":"2026-12-03T00:00:00Z"}}"#,
+        ).unwrap();
+        let provisioner = ScriptedProvisioner::workspace();
+        let outcome = run(&provisioner, &FolderProbe::in_drive("x"), &store).await;
+        assert!(
+            matches!(
+                outcome,
+                SelectionOutcome::Failed {
+                    state: ProviderResourceState::NotReady,
+                    ..
+                }
+            ),
+            "{outcome:?}"
+        );
+        assert!(create_drive_calls(&provisioner).is_empty());
+        assert_eq!(store.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert_eq!(
+            load_hint(&store.inner, ACCOUNT)
+                .unwrap()
+                .create_request_id
+                .as_deref(),
+            Some("req-pending"),
+            "the pending request id survives"
+        );
+    }
+
+    #[test]
+    fn transient_read_failure_during_read_modify_write_writes_nothing_or_reports_unknown() {
+        // Failure on the pre-write read: nothing is written.
+        let store = FlakyReadStore::failing(vec![0]);
+        let hint = DriveStorageHint {
+            shared_drive_id: Some("drive-1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            store_hint(&store, ACCOUNT, &hint),
+            Err(DriveHintError::Inaccessible)
+        );
+        assert_eq!(store.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+        // Failure on the readback: durable state is reported unknown.
+        let store = FlakyReadStore::failing(vec![1]);
+        assert_eq!(
+            store_hint(&store, ACCOUNT, &hint),
+            Err(DriveHintError::ReadbackMismatch)
+        );
+    }
+
+    #[test]
+    fn storing_one_account_hint_retains_other_accounts() {
+        let store = InMemorySecretsStore::new();
+        let first = DriveStorageHint {
+            shared_drive_id: Some("drive-a".into()),
+            ..Default::default()
+        };
+        let second = DriveStorageHint {
+            shared_drive_id: Some("drive-b".into()),
+            ..Default::default()
+        };
+        store_hint(&store, "a@example.com", &first).unwrap();
+        store_hint(&store, "B@Example.com", &second).unwrap();
+        assert_eq!(load_hint(&store, "a@example.com").unwrap(), first);
+        assert_eq!(load_hint(&store, "b@example.com").unwrap(), second);
     }
 
     #[tokio::test]

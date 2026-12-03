@@ -281,13 +281,41 @@ fn scopes_from_env_value(value: Option<String>) -> Vec<String> {
 /// or file-based store. Secret values never appear in logs, HTTP
 /// responses, or `ConnectionRegistry`.
 pub trait SecretsStore: Send + Sync {
-    /// Read a secret by source_id and key. Returns `None` if not found.
-    fn read_secret(&self, source_id: &str, key: &str) -> Option<String>;
+    /// Read a secret, distinguishing a genuinely absent record (`Ok(None)`)
+    /// from a store that could not be read (`Err`). Custody records whose
+    /// absence means "start fresh" (Drive provisioning hints, the member
+    /// ACL journal) must use this, never [`SecretsStore::read_secret`].
+    fn read_secret_checked(
+        &self,
+        source_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, SecretReadError>;
+    /// Read a secret by source_id and key. Returns `None` if not found
+    /// **or if the store could not be read**; callers that must tell the
+    /// two apart use [`SecretsStore::read_secret_checked`].
+    fn read_secret(&self, source_id: &str, key: &str) -> Option<String> {
+        self.read_secret_checked(source_id, key).ok().flatten()
+    }
     /// Write a secret by source_id and key.
     fn write_secret(&self, source_id: &str, key: &str, value: &str) -> anyhow::Result<()>;
     /// Delete a secret by source_id and key.
     fn delete_secret(&self, source_id: &str, key: &str) -> anyhow::Result<()>;
 }
+
+/// The secrets store could not be read. The message describes the store
+/// operation only and never contains secret material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretReadError {
+    pub message: String,
+}
+
+impl std::fmt::Display for SecretReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SecretReadError {}
 
 /// In-memory secrets store for testing.
 ///
@@ -304,12 +332,19 @@ impl InMemorySecretsStore {
 }
 
 impl SecretsStore for InMemorySecretsStore {
-    fn read_secret(&self, source_id: &str, key: &str) -> Option<String> {
-        self.secrets
+    fn read_secret_checked(
+        &self,
+        source_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, SecretReadError> {
+        Ok(self
+            .secrets
             .lock()
-            .ok()?
+            .map_err(|_| SecretReadError {
+                message: "in-memory secrets store lock poisoned".into(),
+            })?
             .get(&(source_id.to_string(), key.to_string()))
-            .cloned()
+            .cloned())
     }
 
     fn write_secret(&self, source_id: &str, key: &str, value: &str) -> anyhow::Result<()> {
