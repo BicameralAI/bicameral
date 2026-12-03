@@ -77,3 +77,70 @@ def _fetch_supabase_user(token: str, settings: CloudSettings) -> dict[str, Any]:
         'email_confirmed_at': payload.get('email_confirmed_at'),
         'user_metadata': metadata,
     }
+
+
+SUPABASE_AUTH_USER_TIMEOUT_SECONDS = 3.0
+
+# Test seam: tests install an ``httpx.MockTransport`` here to fake the
+# Supabase Auth endpoint. ``None`` uses the real network transport.
+_auth_user_transport: httpx.BaseTransport | None = None
+
+
+def supabase_account_email_verified(
+    token: str,
+    *,
+    user_id: str,
+    email: str,
+    settings: CloudSettings,
+) -> bool:
+    """Confirm a Supabase account email through an authenticated user lookup.
+
+    Calls Supabase Auth ``GET {SUPABASE_URL}/auth/v1/user`` server-side with the
+    caller's own access token. The email counts as verified only when the
+    response is HTTP 200 JSON whose ``id`` equals the validated JWT ``sub``,
+    whose ``email`` matches the JWT email (trimmed, case-insensitive), and
+    whose ``email_confirmed_at`` (or ``confirmed_at``) is a non-blank string.
+
+    Fails closed: no configured URL/key, any non-200 status, timeout, network
+    error, malformed JSON, id or email mismatch, or missing confirmation
+    returns ``False`` and never raises. ``user_metadata`` is user-editable and
+    is never consulted. This verifies a Supabase account email only; it is not
+    evidence of a Google (or other OAuth) provider identity.
+    """
+
+    api_key = settings.supabase_anon_key or settings.supabase_service_key
+    expected_email = email.strip().lower() if isinstance(email, str) else ''
+    if not settings.supabase_url or not api_key or not user_id or not expected_email:
+        return False
+
+    url = settings.supabase_url.rstrip('/') + '/auth/v1/user'
+    headers = {
+        'apikey': api_key,
+        'authorization': f'Bearer {token}',
+        'accept': 'application/json',
+    }
+    try:
+        with httpx.Client(
+            transport=_auth_user_transport,
+            timeout=SUPABASE_AUTH_USER_TIMEOUT_SECONDS,
+        ) as client:
+            response = client.get(url, headers=headers)
+        if response.status_code != 200:
+            return False
+        body = response.json()
+    except (httpx.HTTPError, ValueError):
+        return False
+
+    if not isinstance(body, dict) or body.get('id') != user_id:
+        return False
+    returned_email = body.get('email')
+    if (
+        not isinstance(returned_email, str)
+        or returned_email.strip().lower() != expected_email
+    ):
+        return False
+    for field in ('email_confirmed_at', 'confirmed_at'):
+        confirmed = body.get(field)
+        if isinstance(confirmed, str) and confirmed.strip():
+            return True
+    return False

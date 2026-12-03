@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -50,6 +51,23 @@ def _reset_settings():
             supabase_service_key=None,
             product_creation_proof_verification_keys_json=PROOF_VERIFICATION_KEYS_JSON,
         )
+    )
+
+
+@pytest.fixture(autouse=True)
+def _offline_supabase_auth_user_lookup(monkeypatch):
+    """Keep the server-side Supabase Auth user lookup off the real network.
+
+    By default every lookup fails (treated as unverified, fail-closed). Tests
+    that exercise the lookup install their own ``httpx.MockTransport``.
+    """
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Supabase Auth lookup offline in tests")
+
+    monkeypatch.setattr(
+        "bicameral_cloud.auth.supabase._auth_user_transport",
+        httpx.MockTransport(offline),
     )
 
 

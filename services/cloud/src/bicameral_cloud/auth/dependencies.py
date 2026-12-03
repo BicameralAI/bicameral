@@ -7,9 +7,12 @@ provides the same interface for tests and local development.
 
 from __future__ import annotations
 
+from typing import Any
+
 from fastapi import Depends, Header, HTTPException
 from jwt.exceptions import InvalidTokenError
 
+from bicameral_cloud.auth import supabase as supabase_auth
 from bicameral_cloud.auth.design_partner_allowlist import (
     DesignPartnerAllowlist,
     DesignPartnerAllowlistUnavailable,
@@ -63,7 +66,7 @@ def _resolve_from_supabase(
     email: str = payload.get('email', '')
     metadata = payload.get('user_metadata') or {}
     display_name: str | None = metadata.get('full_name') or metadata.get('name')
-    email_verified = _verified_email_claim(payload)
+    email_verified = _resolve_email_verified(token, payload, settings)
     user = AuthenticatedUser(
         user_id=user_id,
         email=email,
@@ -73,6 +76,38 @@ def _resolve_from_supabase(
     _require_design_partner_access(user, settings)
     store.upsert_user(user)
     return user
+
+
+def _resolve_email_verified(
+    token: str,
+    payload: dict[str, Any],
+    settings: CloudSettings,
+) -> bool:
+    """Decide email verification for a validated Supabase identity, fail-closed.
+
+    The validated payload is the first source (``_verified_email_claim``). When
+    it does not already prove verification and carries no explicit
+    ``email_verified`` claim, consult the server-side authenticated Supabase
+    Auth user lookup: Supabase HS256 access tokens omit the confirmation
+    claims, so ordinary users are repaired here. An explicit
+    ``email_verified: false`` stays unverified without a lookup. When no JWT
+    secret is configured the payload already came from the Auth user endpoint,
+    so no second lookup is made. Lookup unavailability never raises; it is
+    simply unverified. This verifies a Supabase account email only, not a
+    Google provider identity.
+    """
+
+    if _verified_email_claim(payload):
+        return True
+    if 'email_verified' in payload or not settings.supabase_jwt_secret:
+        return False
+    email = payload.get('email')
+    return supabase_auth.supabase_account_email_verified(
+        token,
+        user_id=payload['sub'],
+        email=email if isinstance(email, str) else '',
+        settings=settings,
+    )
 
 
 def _verified_email_claim(payload: dict) -> bool:
