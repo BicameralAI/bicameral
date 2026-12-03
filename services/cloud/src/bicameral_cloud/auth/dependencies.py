@@ -114,8 +114,9 @@ def _verified_email_claim(payload: dict) -> bool:
     """Fail-closed email verification from server-authoritative claims only.
 
     Verified only when the validated payload carries an explicit boolean
-    ``email_verified: true`` or Supabase's server-set ``email_confirmed_at``
-    timestamp. An explicit non-true ``email_verified`` wins over the timestamp.
+    ``email_verified: true`` or a well-formed Supabase server-set
+    ``email_confirmed_at`` timestamp (never the generic ``confirmed_at``).
+    An explicit non-true ``email_verified`` wins over the timestamp.
     ``user_metadata`` is user-editable in Supabase and is never consulted, and
     a missing claim is unverified. This verifies a Supabase account email only;
     it is not evidence of a Google provider identity (issuer/subject).
@@ -123,8 +124,7 @@ def _verified_email_claim(payload: dict) -> bool:
 
     if 'email_verified' in payload:
         return payload['email_verified'] is True
-    confirmed_at = payload.get('email_confirmed_at')
-    return isinstance(confirmed_at, str) and bool(confirmed_at.strip())
+    return supabase_auth.email_confirmation_timestamp(payload.get('email_confirmed_at'))
 
 
 def _require_design_partner_access(

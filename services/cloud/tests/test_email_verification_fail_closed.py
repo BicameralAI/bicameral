@@ -43,6 +43,11 @@ CONFIRMED = "2026-01-01T00:00:00Z"
         ({"email_confirmed_at": "   "}, False),
         ({"email_confirmed_at": None}, False),
         ({"confirmed_at": CONFIRMED}, False),
+        ({"email_confirmed_at": "yes"}, False),
+        ({"email_confirmed_at": "not-a-date"}, False),
+        ({"email_confirmed_at": "2026-01-01T00:00:00"}, False),
+        ({"email_confirmed_at": 1767225600}, False),
+        ({"email_confirmed_at": "2026-01-01T00:00:00.123456+00:00"}, True),
         ({"email_verified": True}, True),
         ({"email_confirmed_at": CONFIRMED}, True),
     ],
@@ -201,14 +206,31 @@ def test_lookup_verifies_ordinary_user(store, allow_design_partner, auth_endpoin
     assert request.headers["apikey"] == "anon-key"
 
 
-def test_lookup_accepts_confirmed_at_and_service_key(
-    store, allow_design_partner, auth_endpoint
-):
-    calls = auth_endpoint(_respond(email_confirmed_at=None, confirmed_at=CONFIRMED))
+def test_lookup_accepts_the_service_key(store, allow_design_partner, auth_endpoint):
+    calls = auth_endpoint(_respond())
     settings = _lookup_settings(supabase_anon_key=None)
     user = _resolve_from_supabase(_token(), settings, store)
     assert user.email_verified is True
     assert calls[0].headers["apikey"] == "service-role-key"
+
+
+def test_phone_confirmed_account_with_unconfirmed_email_is_not_verified(
+    store, allow_design_partner, auth_endpoint
+):
+    # Supabase sets the generic ``confirmed_at`` when either the email or the
+    # phone is confirmed; only ``email_confirmed_at`` proves the email.
+    calls = auth_endpoint(
+        _respond(
+            email_confirmed_at=None,
+            confirmed_at=CONFIRMED,
+            phone="+15555550100",
+            phone_confirmed_at=CONFIRMED,
+        )
+    )
+    user = _resolve_from_supabase(_token(), _lookup_settings(), store)
+    assert user.email_verified is False
+    assert user.verified_email_domain is None
+    assert len(calls) == 1
 
 
 def test_verified_claim_skips_lookup(store, allow_design_partner, auth_endpoint):
@@ -248,6 +270,15 @@ def test_explicit_false_claim_stays_unverified_without_lookup(
         pytest.param(_respond(email=None), id="email-missing"),
         pytest.param(_respond(email_confirmed_at=None), id="unconfirmed"),
         pytest.param(_respond(email_confirmed_at="  "), id="blank-confirmation"),
+        pytest.param(
+            _respond(email_confirmed_at="garbage"), id="malformed-confirmation"
+        ),
+        pytest.param(
+            _respond(email_confirmed_at="2026-01-01T00:00:00"), id="naive-confirmation"
+        ),
+        pytest.param(_respond(email_confirmed_at=True), id="non-string-confirmation"),
+        pytest.param(_raise(httpx.InvalidURL("bad url")), id="invalid-url"),
+        pytest.param(_raise(RuntimeError("unexpected")), id="unexpected-error"),
         pytest.param(
             _respond(email_confirmed_at=None, user_metadata={"email_verified": True}),
             id="metadata-ignored",
@@ -300,3 +331,23 @@ def test_lookup_skipped_when_jwt_has_no_email(auth_endpoint, email):
 
 def test_lookup_uses_short_timeout():
     assert SUPABASE_AUTH_USER_TIMEOUT_SECONDS <= 3.0
+
+
+def test_auth_user_endpoint_non_object_json_is_an_invalid_token(monkeypatch):
+    """The no-JWT-secret path maps a non-object user body to a typed error."""
+
+    from jwt.exceptions import InvalidTokenError
+
+    from bicameral_cloud.auth import supabase as supabase_auth
+
+    class _Response:
+        status_code = 200
+
+        @staticmethod
+        def json():
+            return ["not", "an", "object"]
+
+    monkeypatch.setattr(supabase_auth.httpx, "get", lambda *a, **k: _Response())
+    settings = _lookup_settings(supabase_jwt_secret=None)
+    with pytest.raises(InvalidTokenError):
+        supabase_auth._fetch_supabase_user("token", settings)

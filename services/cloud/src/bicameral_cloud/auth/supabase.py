@@ -8,6 +8,7 @@ JWT secret requirement for the alpha deployment.
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -61,6 +62,8 @@ def _fetch_supabase_user(token: str, settings: CloudSettings) -> dict[str, Any]:
         payload = response.json()
     except ValueError as exc:
         raise InvalidTokenError("Supabase Auth API returned invalid JSON") from exc
+    if not isinstance(payload, dict):
+        raise InvalidTokenError("Supabase Auth API returned a non-object user")
 
     user_id = payload.get('id')
     email = payload.get('email') or ''
@@ -77,6 +80,25 @@ def _fetch_supabase_user(token: str, settings: CloudSettings) -> dict[str, Any]:
         'email_confirmed_at': payload.get('email_confirmed_at'),
         'user_metadata': metadata,
     }
+
+
+def email_confirmation_timestamp(value: object) -> bool:
+    """True only for a well-formed, timezone-aware ISO 8601 timestamp string.
+
+    Used for Supabase's email-specific ``email_confirmed_at``. Blank,
+    non-string, unparseable or naive values are not confirmation.
+    """
+
+    if not isinstance(value, str) or not value.strip():
+        return False
+    raw = value.strip()
+    if raw.endswith(('Z', 'z')):
+        raw = raw[:-1] + '+00:00'
+    try:
+        parsed = datetime.fromisoformat(raw)
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None and parsed.utcoffset() is not None
 
 
 SUPABASE_AUTH_USER_TIMEOUT_SECONDS = 3.0
@@ -99,7 +121,10 @@ def supabase_account_email_verified(
     caller's own access token. The email counts as verified only when the
     response is HTTP 200 JSON whose ``id`` equals the validated JWT ``sub``,
     whose ``email`` matches the JWT email (trimmed, case-insensitive), and
-    whose ``email_confirmed_at`` (or ``confirmed_at``) is a non-blank string.
+    whose email-specific ``email_confirmed_at`` is a well-formed timestamp.
+    The generic ``confirmed_at`` is never accepted: Supabase sets it when
+    either the email or the phone is confirmed, so a phone-confirmed account
+    with an unconfirmed email would otherwise pass.
 
     Fails closed: no configured URL/key, any non-200 status, timeout, network
     error, malformed JSON, id or email mismatch, or missing confirmation
@@ -128,7 +153,7 @@ def supabase_account_email_verified(
         if response.status_code != 200:
             return False
         body = response.json()
-    except (httpx.HTTPError, ValueError):
+    except Exception:  # noqa: BLE001 - fail closed on any lookup failure
         return False
 
     if not isinstance(body, dict) or body.get('id') != user_id:
@@ -139,8 +164,4 @@ def supabase_account_email_verified(
         or returned_email.strip().lower() != expected_email
     ):
         return False
-    for field in ('email_confirmed_at', 'confirmed_at'):
-        confirmed = body.get(field)
-        if isinstance(confirmed, str) and confirmed.strip():
-            return True
-    return False
+    return email_confirmation_timestamp(body.get('email_confirmed_at'))
