@@ -690,14 +690,16 @@ struct RecoverDriveRequest {
 async fn resource_selection_recover_drive(
     State(state): State<AppState>,
     headers: axum::http::HeaderMap,
-    body: axum::body::Bytes,
+    request: Result<Json<RecoverDriveRequest>, axum::extract::rejection::JsonRejection>,
 ) -> Response {
     use crate::routes::GoogleDriveAccessTokenError;
 
+    // The session check runs before the body is looked at, so an unpaired
+    // caller always gets 401, whatever it sends.
     if let Err(rejection) = crate::routes::validate_bridge_session(&state, &headers).await {
         return rejection;
     }
-    let Ok(request) = serde_json::from_slice::<RecoverDriveRequest>(&body) else {
+    let Ok(Json(request)) = request else {
         return (
             StatusCode::BAD_REQUEST,
             Json(ResourceSelectionProjection {
@@ -1974,6 +1976,12 @@ mod tests {
             let (status, _) = post_body(&app, RECOVER_URI, token, body).await;
             assert_eq!(status, StatusCode::UNAUTHORIZED);
         }
+        let (status, _) = post_body(&app, RECOVER_URI, None, "not json").await;
+        assert_eq!(
+            status,
+            StatusCode::UNAUTHORIZED,
+            "401 precedes body parsing"
+        );
         assert!(
             provisioner.calls().is_empty(),
             "unpaired calls reach no provider"
