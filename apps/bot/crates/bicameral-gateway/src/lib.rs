@@ -9,6 +9,7 @@
 
 pub mod browser_data_plane;
 pub mod canary_patterns;
+pub mod drive_member_acl;
 pub mod durable_pairing_store;
 pub mod evidence_repository;
 pub mod github_device_flow;

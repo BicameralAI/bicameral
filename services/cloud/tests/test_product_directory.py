@@ -331,6 +331,7 @@ class TestProductPublicationApi:
             {
                 "sub": f"user-{email}",
                 "email": email,
+                "email_verified": True,
                 "aud": "authenticated",
                 "exp": int(time.time()) + 3600,
             },

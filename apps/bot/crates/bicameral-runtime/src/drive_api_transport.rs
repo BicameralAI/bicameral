@@ -118,19 +118,12 @@ impl KeyringGoogleAccessTokenProvider {
         self
     }
 
-    fn read_stored_token(&self) -> Option<StoredOAuthToken> {
-        let read = |source_id: &str| {
-            self.secrets_store
-                .read_secret(
-                    source_id,
-                    bicameral_config::connections::connection_keys::OAUTH_TOKEN_KEY,
-                )
-                .and_then(|value| bicameral_config::parse_stored_oauth_token(&value))
-                .filter(|token| token.is_usable())
-        };
-        read(bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID).or_else(|| {
-            read(bicameral_config::connections::legacy_aliases::GOOGLE_DRIVE_SOURCE_AUTH)
-        })
+    /// The usable stored credential. An unreadable store is an error, never
+    /// "absent", and never falls back to the legacy alias.
+    fn read_stored_token(&self) -> Result<Option<StoredOAuthToken>, DriveTransportError> {
+        bicameral_config::read_usable_google_oauth_token(self.secrets_store.as_ref()).map_err(
+            |_| auth_error("The Google credential store could not be read. Unlock it and retry."),
+        )
     }
 
     /// Perform a `refresh_token` grant and persist the rotated envelope.
@@ -266,7 +259,7 @@ impl KeyringGoogleAccessTokenProvider {
 
 impl DriveAccessTokenProvider for KeyringGoogleAccessTokenProvider {
     fn access_token(&self) -> Result<String, DriveTransportError> {
-        let Some(stored) = self.read_stored_token() else {
+        let Some(stored) = self.read_stored_token()? else {
             return Err(auth_error(
                 "No usable Google credential is stored. Connect Google first.",
             ));
@@ -291,7 +284,7 @@ impl DriveAccessTokenProvider for KeyringGoogleAccessTokenProvider {
                     .refresh_lock
                     .lock()
                     .map_err(|_| auth_error("Google credential refresh state is poisoned."))?;
-                if let Some(StoredOAuthToken::Envelope(current)) = self.read_stored_token() {
+                if let Some(StoredOAuthToken::Envelope(current)) = self.read_stored_token()? {
                     if !Self::needs_refresh(&current) {
                         return Ok(current.access_token.clone());
                     }
@@ -330,6 +323,21 @@ pub struct HttpDriveApiTransport {
     token_provider: Arc<dyn DriveAccessTokenProvider>,
     api_base: String,
     client: OnceLock<reqwest::blocking::Client>,
+    /// Set by [`DriveApiTransport::bind_write_identity`]: the exact access
+    /// token whose identity and folder scope were just verified. Once set,
+    /// every request uses it instead of re-reading the credential store, so
+    /// a credential replaced after the check cannot redirect the write. If
+    /// it expires mid-operation the provider rejects it and the write fails
+    /// closed; it is never silently swapped for a fresh credential.
+    bound: std::sync::Mutex<Option<BoundWrite>>,
+}
+
+/// The verified token and the scope it was verified for.
+#[derive(Clone)]
+struct BoundWrite {
+    token: String,
+    folder_id: String,
+    binding: crate::drive_api_event_store::DriveWriteBinding,
 }
 
 impl HttpDriveApiTransport {
@@ -338,7 +346,210 @@ impl HttpDriveApiTransport {
             token_provider,
             api_base: DEFAULT_API_BASE.to_string(),
             client: OnceLock::new(),
+            bound: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The token for the next request: the bound one when a write binding
+    /// is in force, otherwise the provider's current credential.
+    fn access_token(&self) -> Result<String, DriveTransportError> {
+        match self.bound_write()? {
+            Some(bound) => Ok(bound.token),
+            None => self.token_provider.access_token(),
+        }
+    }
+
+    fn bound_write(&self) -> Result<Option<BoundWrite>, DriveTransportError> {
+        Ok(self
+            .bound
+            .lock()
+            .map_err(|_| auth_error("Google Drive write binding state is poisoned."))?
+            .clone())
+    }
+
+    /// Full scope audit with `access_token`: folder identity, drive and
+    /// limited access; folder direct permissions; the bound Shared Drive's
+    /// privileged permissions; then the folder flags again.
+    fn audit_bound_scope(
+        &self,
+        access_token: &str,
+        folder_id: &str,
+        binding: &crate::drive_api_event_store::DriveWriteBinding,
+    ) -> Result<(), DriveTransportError> {
+        let owner = binding.owner_google_account.trim();
+        self.confirm_bound_folder(access_token, folder_id, &binding.drive_id)?;
+        self.confirm_bound_folder_permissions(access_token, folder_id, owner)?;
+        self.confirm_bound_drive_organizers(access_token, &binding.drive_id, owner)?;
+        // Limited access looks the same to the enumeration whether or not it
+        // was just re-enabled; confirm the flag again after it.
+        self.confirm_bound_folder(access_token, folder_id, &binding.drive_id)
+    }
+
+    /// Every privileged permission on the bound Shared Drive (`owner`,
+    /// `organizer`, `fileOrganizer`) must be the owner's own user entry, the
+    /// owner must be an organizer, and every other entry must carry a known
+    /// non-privileged role. Organizers bypass limited access, so this is the
+    /// only way a foreign organizer added after the gateway check is caught.
+    fn confirm_bound_drive_organizers(
+        &self,
+        access_token: &str,
+        drive_id: &str,
+        owner: &str,
+    ) -> Result<(), DriveTransportError> {
+        const PRIVILEGED: [&str; 3] = ["owner", "organizer", "fileOrganizer"];
+        const NON_PRIVILEGED: [&str; 3] = ["writer", "commenter", "reader"];
+        let mut page_token: Option<String> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut owner_is_organizer = false;
+        for _ in 0..PERMISSION_PAGE_BUDGET {
+            let mut url = format!(
+                "{}/drive/v3/files/{}/permissions?supportsAllDrives=true&pageSize=100\
+                 &fields=nextPageToken,permissions(type,role,emailAddress)",
+                self.api_base,
+                urlencode(drive_id)
+            );
+            if let Some(token) = &page_token {
+                url.push_str(&format!("&pageToken={}", urlencode(token)));
+            }
+            let page = self.get_json(url, access_token.to_string())?;
+            let permissions = page["permissions"].as_array().ok_or_else(|| {
+                invalid("Google Drive did not enumerate Shared Drive organizers.")
+            })?;
+            for permission in permissions {
+                let role = permission["role"].as_str().unwrap_or_default();
+                if PRIVILEGED.contains(&role) {
+                    let is_owner = permission["type"].as_str() == Some("user")
+                        && permission["emailAddress"]
+                            .as_str()
+                            .is_some_and(|email| email.trim().eq_ignore_ascii_case(owner));
+                    if !is_owner {
+                        return Err(DriveTransportError::new(
+                            DriveTransportErrorKind::Conflict,
+                            "The Shared Drive has an organizer outside the validated owner.",
+                        ));
+                    }
+                    owner_is_organizer |= role == "organizer";
+                } else if !NON_PRIVILEGED.contains(&role) {
+                    return Err(invalid(
+                        "Google Drive returned a Shared Drive permission that could not be \
+                         classified.",
+                    ));
+                }
+            }
+            match Self::next_page_token(&page, &mut seen)? {
+                Some(token) => page_token = Some(token),
+                None if owner_is_organizer => return Ok(()),
+                None => {
+                    return Err(DriveTransportError::new(
+                        DriveTransportErrorKind::Conflict,
+                        "Google Drive did not confirm the validated owner as Shared Drive \
+                         organizer.",
+                    ))
+                }
+            }
+        }
+        Err(invalid(
+            "Google Drive Shared Drive permission enumeration exceeded the safety limit.",
+        ))
+    }
+
+    /// Exact folder identity and scope for a bound write.
+    fn confirm_bound_folder(
+        &self,
+        access_token: &str,
+        folder_id: &str,
+        drive_id: &str,
+    ) -> Result<(), DriveTransportError> {
+        let url = format!(
+            "{}/drive/v3/files/{}?supportsAllDrives=true\
+             &fields=id,mimeType,trashed,driveId,inheritedPermissionsDisabled",
+            self.api_base,
+            urlencode(folder_id)
+        );
+        let json = self.get_json(url, access_token.to_string())?;
+        let scope_changed = |message: &str| {
+            Err(DriveTransportError::new(
+                DriveTransportErrorKind::Conflict,
+                message.to_string(),
+            ))
+        };
+        if json["id"].as_str() != Some(folder_id)
+            || json["mimeType"].as_str() != Some("application/vnd.google-apps.folder")
+        {
+            return scope_changed("The event-store folder is not the folder that was validated.");
+        }
+        if json["trashed"].as_bool() != Some(false) {
+            return scope_changed(
+                "The event-store folder is in the trash or its state is unknown.",
+            );
+        }
+        if json["driveId"].as_str() != Some(drive_id) {
+            return scope_changed(
+                "The event-store folder is no longer in the validated shared drive.",
+            );
+        }
+        if json["inheritedPermissionsDisabled"].as_bool() != Some(true) {
+            return scope_changed("The event-store folder no longer has limited access.");
+        }
+        Ok(())
+    }
+
+    /// Every permission on the folder: inherited entries (Shared Drive
+    /// membership and organizers) are allowed; a direct entry must be the
+    /// owner's own user permission. Malformed entries, origins or
+    /// pagination fail closed.
+    fn confirm_bound_folder_permissions(
+        &self,
+        access_token: &str,
+        folder_id: &str,
+        owner: &str,
+    ) -> Result<(), DriveTransportError> {
+        let mut page_token: Option<String> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..PERMISSION_PAGE_BUDGET {
+            let mut url = format!(
+                "{}/drive/v3/files/{}/permissions?supportsAllDrives=true&pageSize=100\
+                 &fields=nextPageToken,permissions(type,role,emailAddress,permissionDetails(inherited))",
+                self.api_base,
+                urlencode(folder_id)
+            );
+            if let Some(token) = &page_token {
+                url.push_str(&format!("&pageToken={}", urlencode(token)));
+            }
+            let page = self.get_json(url, access_token.to_string())?;
+            let permissions = page["permissions"]
+                .as_array()
+                .ok_or_else(|| invalid("Google Drive did not enumerate folder permissions."))?;
+            for permission in permissions {
+                let details = permission["permissionDetails"]
+                    .as_array()
+                    .filter(|details| !details.is_empty())
+                    .ok_or_else(|| invalid("Google Drive omitted folder permission origins."))?;
+                if details.iter().any(|d| d["inherited"].as_bool().is_none()) {
+                    return Err(invalid("Google Drive omitted folder permission origins."));
+                }
+                let direct = details
+                    .iter()
+                    .any(|d| d["inherited"].as_bool() == Some(false));
+                let is_owner = permission["type"].as_str() == Some("user")
+                    && permission["emailAddress"]
+                        .as_str()
+                        .is_some_and(|email| email.trim().eq_ignore_ascii_case(owner));
+                if direct && !is_owner {
+                    return Err(DriveTransportError::new(
+                        DriveTransportErrorKind::Conflict,
+                        "The event-store folder has a direct permission that was not validated.",
+                    ));
+                }
+            }
+            match Self::next_page_token(&page, &mut seen)? {
+                Some(token) => page_token = Some(token),
+                None => return Ok(()),
+            }
+        }
+        Err(invalid(
+            "Google Drive permission enumeration exceeded the safety limit.",
+        ))
     }
 
     /// Test seam: point every request at a deterministic host.
@@ -376,43 +587,109 @@ impl HttpDriveApiTransport {
         })
     }
 
-    fn objects_from_files(value: &serde_json::Value) -> Vec<DriveRemoteObject> {
-        value["files"]
+    /// Canonical event objects on one listing page.
+    ///
+    /// Fail closed on anything that could make a partial or forged listing
+    /// look complete: a missing or malformed `files` array, a file entry
+    /// that is not an object, and a marked file whose id or name is blank
+    /// or whose marker does not equal its name (the daemon always writes
+    /// `marker == name`). Unmarked files are unrelated and are skipped.
+    fn objects_from_files(
+        value: &serde_json::Value,
+    ) -> Result<Vec<DriveRemoteObject>, DriveTransportError> {
+        let files = value["files"]
             .as_array()
-            .map(|files| {
-                files
-                    .iter()
-                    // Drive v3 has no key-only `appProperties has { key=... }`
-                    // filter (it 400s "Invalid Value"), so canonical events are
-                    // discriminated client-side by the marker appProperty the
-                    // daemon itself wrote on create.
-                    .filter(|file| {
-                        file["appProperties"]
-                            .get(CANONICAL_EVENT_MARKER_KEY)
-                            .and_then(serde_json::Value::as_str)
-                            .is_some_and(|value| !value.is_empty())
-                    })
-                    .map(|file| DriveRemoteObject {
-                        file_id: file["id"].as_str().unwrap_or_default().to_string(),
-                        name: file["name"].as_str().unwrap_or_default().to_string(),
-                        version: file["headRevisionId"]
-                            .as_str()
-                            .or_else(|| file["version"].as_str())
-                            .map(String::from),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .ok_or_else(|| invalid("Google Drive did not return a readable file listing."))?;
+        let mut objects = Vec::new();
+        for file in files {
+            if !file.is_object() {
+                return Err(invalid(
+                    "Google Drive returned a malformed file listing entry.",
+                ));
+            }
+            // Drive v3 has no key-only `appProperties has { key=... }`
+            // filter (it 400s "Invalid Value"), so canonical events are
+            // discriminated client-side by the marker appProperty the
+            // daemon itself wrote on create.
+            let marker = match file["appProperties"].get(CANONICAL_EVENT_MARKER_KEY) {
+                None => continue,
+                Some(serde_json::Value::String(marker)) if !marker.is_empty() => marker,
+                Some(_) => {
+                    return Err(invalid(
+                        "A canonical event object carries a malformed marker.",
+                    ))
+                }
+            };
+            let file_id = file["id"].as_str().unwrap_or_default();
+            let name = file["name"].as_str().unwrap_or_default();
+            if file_id.trim().is_empty() || name.trim().is_empty() {
+                return Err(invalid(
+                    "A canonical event object is missing its provider id or name.",
+                ));
+            }
+            if marker != name {
+                return Err(DriveTransportError::new(
+                    DriveTransportErrorKind::Conflict,
+                    "A canonical event object's marker does not match its name.",
+                ));
+            }
+            objects.push(DriveRemoteObject {
+                file_id: file_id.to_string(),
+                name: name.to_string(),
+                version: file["headRevisionId"]
+                    .as_str()
+                    .or_else(|| file["version"].as_str())
+                    .map(String::from),
+            });
+        }
+        Ok(objects)
+    }
+
+    /// Interpret `nextPageToken`: only an absent token ends the listing. A
+    /// present non-string or empty token, or one already seen, fails closed.
+    fn next_page_token(
+        page: &serde_json::Value,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) -> Result<Option<String>, DriveTransportError> {
+        match page.get("nextPageToken") {
+            None => Ok(None),
+            Some(serde_json::Value::String(token)) if !token.is_empty() => {
+                if seen.insert(token.clone()) {
+                    Ok(Some(token.clone()))
+                } else {
+                    Err(invalid("Google Drive repeated a file listing page."))
+                }
+            }
+            Some(_) => Err(invalid("Google Drive returned a malformed page token.")),
+        }
+    }
+
+    /// One listing page: its canonical objects and the next page token.
+    /// Google documents `incompleteSearch` for results that may omit
+    /// matching files; a possibly partial listing is never accepted.
+    fn listing_page(
+        page: &serde_json::Value,
+        seen: &mut std::collections::BTreeSet<String>,
+    ) -> Result<(Vec<DriveRemoteObject>, Option<String>), DriveTransportError> {
+        match page.get("incompleteSearch") {
+            None | Some(serde_json::Value::Bool(false)) => {}
+            Some(_) => return Err(invalid("Google Drive reported an incomplete file listing.")),
+        }
+        let objects = Self::objects_from_files(page)?;
+        let next = Self::next_page_token(page, seen)?;
+        Ok((objects, next))
     }
 
     fn list_with_query(&self, query: &str) -> Result<Vec<DriveRemoteObject>, DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        let access_token = self.access_token()?;
         let mut objects = Vec::new();
         let mut page_token: Option<String> = None;
-        loop {
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        for _ in 0..LISTING_PAGE_BUDGET {
             let mut url = format!(
                 "{}/drive/v3/files?q={}&supportsAllDrives=true&includeItemsFromAllDrives=true\
-                 &fields=nextPageToken,files(id,name,headRevisionId,appProperties)&pageSize=1000",
+                 &fields=nextPageToken,incompleteSearch,files(id,name,headRevisionId,appProperties)\
+                 &pageSize=1000",
                 self.api_base,
                 urlencode(query),
             );
@@ -420,13 +697,16 @@ impl HttpDriveApiTransport {
                 url.push_str(&format!("&pageToken={}", urlencode(token)));
             }
             let json = self.get_json(url, access_token.clone())?;
-            objects.extend(Self::objects_from_files(&json));
-            match json["nextPageToken"].as_str() {
-                Some(token) if !token.is_empty() => page_token = Some(token.to_string()),
-                _ => break,
+            let (page, next) = Self::listing_page(&json, &mut seen_tokens)?;
+            objects.extend(page);
+            match next {
+                Some(token) => page_token = Some(token),
+                None => return Ok(objects),
             }
         }
-        Ok(objects)
+        Err(invalid(
+            "Google Drive file listing exceeded the page safety limit.",
+        ))
     }
 }
 
@@ -458,7 +738,7 @@ impl DriveApiTransport for HttpDriveApiTransport {
         name: &str,
         body: &[u8],
     ) -> Result<DriveRemoteObject, DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        let access_token = self.access_token()?;
         let metadata = serde_json::json!({
             "name": name,
             "parents": [folder_id],
@@ -519,7 +799,7 @@ impl DriveApiTransport for HttpDriveApiTransport {
     }
 
     fn download_file(&self, file_id: &str) -> Result<Vec<u8>, DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        let access_token = self.access_token()?;
         let url = format!(
             "{}/drive/v3/files/{}?alt=media&supportsAllDrives=true",
             self.api_base, file_id
@@ -557,19 +837,38 @@ impl DriveApiTransport for HttpDriveApiTransport {
     }
 
     fn probe_folder(&self, folder_id: &str) -> Result<(), DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        // The adapter probes before every append. Under a write binding the
+        // whole scope (folder, folder ACL, Shared Drive organizers) is
+        // audited again here with the same pinned token, immediately before
+        // the write. This narrows, but cannot close, the window for an
+        // external ACL change: Drive offers no conditional write on ACL state.
+        if let Some(bound) = self.bound_write()? {
+            if bound.folder_id != folder_id {
+                return Err(DriveTransportError::new(
+                    DriveTransportErrorKind::Conflict,
+                    "The write is bound to a different event-store folder.",
+                ));
+            }
+            self.audit_bound_scope(&bound.token, folder_id, &bound.binding)?;
+        }
+        let access_token = self.access_token()?;
         let url = format!(
             "{}/drive/v3/files/{}?supportsAllDrives=true\
              &fields=id,mimeType,trashed,capabilities/canAddChildren",
             self.api_base, folder_id
         );
         let json = self.get_json(url, access_token.clone())?;
+        if json["id"].as_str() != Some(folder_id) {
+            return Err(invalid(
+                "Google Drive returned metadata for a different event-store resource.",
+            ));
+        }
         if json["mimeType"].as_str() != Some("application/vnd.google-apps.folder") {
             return Err(invalid(
                 "The configured event-store resource is not a folder.",
             ));
         }
-        if json["trashed"].as_bool() == Some(true) {
+        if json["trashed"].as_bool() != Some(false) {
             return Err(DriveTransportError::new(
                 DriveTransportErrorKind::NotFound,
                 "The configured event-store folder is in the trash.",
@@ -605,7 +904,57 @@ impl DriveApiTransport for HttpDriveApiTransport {
         }
         Ok(())
     }
+
+    fn bind_write_identity(
+        &self,
+        folder_id: &str,
+        binding: &crate::drive_api_event_store::DriveWriteBinding,
+    ) -> Result<(), DriveTransportError> {
+        let expected = binding.owner_google_account.trim();
+        if expected.is_empty() || binding.drive_id.trim().is_empty() {
+            return Err(auth_error(
+                "The validated Google Drive write binding is incomplete.",
+            ));
+        }
+        let mut bound = self
+            .bound
+            .lock()
+            .map_err(|_| auth_error("Google Drive write binding state is poisoned."))?;
+        if bound.is_some() {
+            return Err(DriveTransportError::new(
+                DriveTransportErrorKind::Conflict,
+                "This Google Drive transport is already bound to a write.",
+            ));
+        }
+        // The token checked here is the token every later request uses.
+        let access_token = self.token_provider.access_token()?;
+        let about = self.get_json(
+            format!("{}/drive/v3/about?fields=user(emailAddress)", self.api_base),
+            access_token.clone(),
+        )?;
+        let current = about["user"]["emailAddress"].as_str().map(str::trim);
+        if !current.is_some_and(|email| !email.is_empty() && email.eq_ignore_ascii_case(expected)) {
+            return Err(auth_error(
+                "The connected Google account is not the account Drive storage was validated \
+                 for. Set up storage again.",
+            ));
+        }
+        self.audit_bound_scope(&access_token, folder_id, binding)?;
+        *bound = Some(BoundWrite {
+            token: access_token,
+            folder_id: folder_id.to_string(),
+            binding: binding.clone(),
+        });
+        Ok(())
+    }
 }
+
+/// Upper bound on listing pages read for one replay or discovery query
+/// (1000 items per page).
+const LISTING_PAGE_BUDGET: usize = 1_000;
+
+/// Upper bound on permission pages read when binding a write (100 per page).
+const PERMISSION_PAGE_BUDGET: usize = 50;
 
 /// Compose the production Drive event store from validated authority.
 ///
@@ -824,12 +1173,82 @@ mod http_transport_tests {
                     "appProperties": { CANONICAL_EVENT_MARKER_KEY: "00000000-0000-0000-0000-000000000001.json" }
                 },
                 { "id": "other", "name": "notes.json" },
-                { "id": "empty-marker", "name": "x.json", "appProperties": { CANONICAL_EVENT_MARKER_KEY: "" } }
+                { "id": "other-props", "name": "y.json", "appProperties": { "unrelated": "1" } }
             ]
         });
-        let objects = HttpDriveApiTransport::objects_from_files(&value);
+        let objects = HttpDriveApiTransport::objects_from_files(&value).unwrap();
         assert_eq!(objects.len(), 1);
         assert_eq!(objects[0].file_id, "evt-1");
+    }
+
+    const EVENT_NAME: &str = "00000000-0000-0000-0000-000000000001.json";
+
+    fn marked(id: &str, name: &str, marker: serde_json::Value) -> serde_json::Value {
+        serde_json::json!({
+            "id": id, "name": name,
+            "appProperties": { CANONICAL_EVENT_MARKER_KEY: marker }
+        })
+    }
+
+    #[test]
+    fn malformed_listings_fail_closed_instead_of_looking_empty() {
+        for value in [
+            serde_json::json!({}),
+            serde_json::json!({"files": null}),
+            serde_json::json!({"files": {"id": "x"}}),
+            serde_json::json!({"files": ["not-an-object"]}),
+            serde_json::json!({"files": [marked("evt", EVENT_NAME, serde_json::json!(""))]}),
+            serde_json::json!({"files": [marked("evt", EVENT_NAME, serde_json::json!(1))]}),
+            serde_json::json!({"files": [marked("", EVENT_NAME, serde_json::json!(EVENT_NAME))]}),
+            serde_json::json!({"files": [marked("evt", "", serde_json::json!(""))]}),
+            // A canonical object renamed (or a marker copied onto another file).
+            serde_json::json!({"files": [marked("evt", "renamed.json", serde_json::json!(EVENT_NAME))]}),
+        ] {
+            assert!(
+                HttpDriveApiTransport::objects_from_files(&value).is_err(),
+                "{value}"
+            );
+        }
+    }
+
+    #[test]
+    fn listing_pages_reject_incomplete_malformed_or_cyclic_pagination() {
+        let ok_files =
+            serde_json::json!([marked("evt", EVENT_NAME, serde_json::json!(EVENT_NAME))]);
+        let mut seen = std::collections::BTreeSet::new();
+        // Complete last page.
+        let (objects, next) = HttpDriveApiTransport::listing_page(
+            &serde_json::json!({"files": ok_files, "incompleteSearch": false}),
+            &mut seen,
+        )
+        .unwrap();
+        assert_eq!((objects.len(), next), (1, None));
+        // A valid token is followed even past an empty page.
+        let (objects, next) = HttpDriveApiTransport::listing_page(
+            &serde_json::json!({"files": [], "nextPageToken": "p2"}),
+            &mut seen,
+        )
+        .unwrap();
+        assert_eq!((objects.len(), next.as_deref()), (0, Some("p2")));
+        // Repeating it is a cycle.
+        assert!(HttpDriveApiTransport::listing_page(
+            &serde_json::json!({"files": [], "nextPageToken": "p2"}),
+            &mut seen,
+        )
+        .is_err());
+        for page in [
+            serde_json::json!({"files": ok_files, "incompleteSearch": true}),
+            serde_json::json!({"files": ok_files, "incompleteSearch": "false"}),
+            serde_json::json!({"files": ok_files, "nextPageToken": 3}),
+            serde_json::json!({"files": ok_files, "nextPageToken": ""}),
+            serde_json::json!({"files": ok_files, "nextPageToken": null}),
+        ] {
+            assert!(
+                HttpDriveApiTransport::listing_page(&page, &mut std::collections::BTreeSet::new())
+                    .is_err(),
+                "{page}"
+            );
+        }
     }
 
     #[test]

@@ -71,6 +71,40 @@ async fn v2_capabilities(State(state): State<AppState>) -> Response {
     }
 }
 
+/// Daemon-derived audit-metadata keys that only the gateway may stamp.
+const DAEMON_DERIVED_SETUP_METADATA_KEYS: [&str; 5] = [
+    bicameral_api::product_registration::PROVIDER_ACCESS_METADATA_KEY,
+    bicameral_api::product_registration::DESCRIPTOR_VALIDATION_METADATA_KEY,
+    bicameral_api::product_registration::VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY,
+    bicameral_api::product_registration::VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY,
+    bicameral_api::product_registration::VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY,
+];
+
+/// Why caller-built authority on `/v2/tool-requests` is refused, if it is.
+fn v2_authority_refusal(
+    authority: &bicameral_api::tool_request::AuthorityContext,
+) -> Option<serde_json::Value> {
+    if authority.auth_method == bicameral_api::tool_request::AuthMethod::HostedBridge {
+        return Some(serde_json::json!({
+            "error": "authority_not_accepted",
+            "kind": "AuthoritySmugglingRejected",
+            "message": "Hosted-bridge authority is minted only by the gateway for a paired session.",
+        }));
+    }
+    let smuggled: Vec<&str> = DAEMON_DERIVED_SETUP_METADATA_KEYS
+        .iter()
+        .copied()
+        .filter(|key| authority.audit_metadata.contains_key(*key))
+        .collect();
+    (!smuggled.is_empty()).then(|| {
+        serde_json::json!({
+            "error": "authority_smuggling_rejected",
+            "kind": "AuthoritySmugglingRejected",
+            "smuggled_fields": smuggled,
+        })
+    })
+}
+
 async fn v2_tool_request(
     State(state): State<AppState>,
     Json(request): Json<bicameral_api::tool_request::ToolRequest>,
@@ -87,6 +121,15 @@ async fn v2_tool_request(
                 .into_response();
         }
     };
+
+    // This local route carries caller-built authority. Hosted-bridge
+    // authority and the daemon-derived setup stamps (descriptor validation,
+    // validated folder, owner Google account, Shared Drive) are minted only by
+    // the gateway after validating a paired session and revalidating the
+    // folder; a caller here must not be able to supply them.
+    if let Some(refusal) = v2_authority_refusal(&request.authority) {
+        return (StatusCode::FORBIDDEN, Json(refusal)).into_response();
+    }
 
     let workspace_root = state.workspace_root.read().await.clone();
     let response = dispatch.dispatch(&request, workspace_root.as_deref());
@@ -4583,18 +4626,10 @@ pub(crate) enum GoogleDriveAccessTokenError {
 pub(crate) async fn google_drive_access_token(
     state: &AppState,
 ) -> Result<String, GoogleDriveAccessTokenError> {
-    let usable = |source_id: &str| {
-        state
-            .secrets_store
-            .read_secret(
-                source_id,
-                bicameral_config::connections::connection_keys::OAUTH_TOKEN_KEY,
-            )
-            .and_then(|value| bicameral_config::parse_stored_oauth_token(&value))
-            .filter(|token| token.is_usable())
-    };
-    let stored = usable(bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID)
-        .or_else(|| usable(bicameral_config::connections::legacy_aliases::GOOGLE_DRIVE_SOURCE_AUTH))
+    // An unreadable credential store is not "not connected", and must not
+    // fall back to the legacy alias (possibly another account).
+    let stored = bicameral_config::read_usable_google_oauth_token(state.secrets_store.as_ref())
+        .map_err(|_| GoogleDriveAccessTokenError::Unavailable)?
         .ok_or(GoogleDriveAccessTokenError::NotConnected)?;
     if !stored.grants_google_drive_scope() {
         return Err(GoogleDriveAccessTokenError::MissingDriveGrant);
@@ -7647,7 +7682,34 @@ async fn hosted_bridge_command(
     // when, and only when, a live daemon-authored `Ready` selection session
     // holds that exact folder. The runtime fails closed without the stamp.
     let validated_event_store_folder =
-        crate::google_resource_selection::validated_event_store_folder(&state, &command).await;
+        match crate::google_resource_selection::validated_event_store_folder(
+            &state, &session, &command,
+        )
+        .await
+        {
+            crate::google_resource_selection::EventStoreFolderValidation::Validated(folder) => {
+                Some(folder)
+            }
+            crate::google_resource_selection::EventStoreFolderValidation::Refused {
+                state: resource_state,
+                message,
+            } => {
+                return (
+                    StatusCode::CONFLICT,
+                    Json(serde_json::json!({
+                        "error": "event_store_not_ready",
+                        "kind": "ProviderResourceNotReady",
+                        "state": resource_state,
+                        "message": message,
+                    })),
+                )
+                    .into_response();
+            }
+            crate::google_resource_selection::EventStoreFolderValidation::NotRequested
+            | crate::google_resource_selection::EventStoreFolderValidation::NoMatchingSelection => {
+                None
+            }
+        };
 
     let authority = bicameral_api::tool_request::AuthorityContext {
         actor_id: format!("bridge:{}", session.cloud_account_id),
@@ -7665,7 +7727,7 @@ async fn hosted_bridge_command(
                 "bridge_origin".into(),
                 serde_json::Value::String(session.origin.clone()),
             );
-            if let Some(folder_id) = validated_event_store_folder {
+            if let Some(validated) = validated_event_store_folder {
                 m.insert(
                     bicameral_api::product_registration::DESCRIPTOR_VALIDATION_METADATA_KEY.into(),
                     serde_json::Value::String(
@@ -7677,7 +7739,19 @@ async fn hosted_bridge_command(
                 m.insert(
                     bicameral_api::product_registration::VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY
                         .into(),
-                    serde_json::Value::String(folder_id),
+                    serde_json::Value::String(validated.folder_id),
+                );
+                // The runtime binds the create's provider writes to the
+                // identity and drive revalidated here (fail closed if absent).
+                m.insert(
+                    bicameral_api::product_registration::VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY
+                        .into(),
+                    serde_json::Value::String(validated.owner_google_account),
+                );
+                m.insert(
+                    bicameral_api::product_registration::VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY
+                        .into(),
+                    serde_json::Value::String(validated.drive_id),
                 );
             }
             m
@@ -8321,6 +8395,30 @@ fn google_loopback_page(status: StatusCode, connected: bool) -> Response {
         axum::response::Html(body),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod v2_authority_tests {
+    use super::*;
+
+    #[test]
+    fn local_v2_route_refuses_hosted_authority_and_daemon_setup_stamps() {
+        let plain = gateway_authority();
+        assert!(v2_authority_refusal(&plain).is_none());
+
+        let mut hosted = gateway_authority();
+        hosted.auth_method = bicameral_api::tool_request::AuthMethod::HostedBridge;
+        assert!(v2_authority_refusal(&hosted).is_some());
+
+        for key in DAEMON_DERIVED_SETUP_METADATA_KEYS {
+            let mut stamped = gateway_authority();
+            stamped
+                .audit_metadata
+                .insert(key.into(), serde_json::Value::String("forged".into()));
+            let refusal = v2_authority_refusal(&stamped).expect(key);
+            assert_eq!(refusal["smuggled_fields"][0], key);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11283,8 +11381,12 @@ mod tests {
     struct FailingSecretsStore;
 
     impl bicameral_config::SecretsStore for FailingSecretsStore {
-        fn read_secret(&self, _source_id: &str, _key: &str) -> Option<String> {
-            None
+        fn read_secret_checked(
+            &self,
+            _source_id: &str,
+            _key: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            Ok(None)
         }
         fn write_secret(&self, _source_id: &str, _key: &str, _value: &str) -> anyhow::Result<()> {
             Err(anyhow::anyhow!("simulated keyring unavailable"))

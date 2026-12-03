@@ -40,6 +40,7 @@ def mint_supabase_jwt(
     secret: str = FAKE_JWT_SECRET,
     sub: str = "user-123",
     ttl_minutes: int = 5,
+    email_verified: bool = True,
 ) -> str:
     """Mint a Supabase-shaped HS256 access token for the fake browser session."""
 
@@ -47,6 +48,8 @@ def mint_supabase_jwt(
     claims = {
         "sub": sub,
         "email": email,
+        # Explicit server-authoritative claim: verification is never defaulted.
+        "email_verified": email_verified,
         "aud": "authenticated",
         "iat": int(now.timestamp()),
         "exp": int((now + timedelta(minutes=ttl_minutes)).timestamp()),

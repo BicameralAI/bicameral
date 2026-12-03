@@ -43,7 +43,7 @@ OTHER_ALLOWED_DOMAIN = "other-partner.com"
 
 
 def _user(user_id: str, email: str) -> AuthenticatedUser:
-    return AuthenticatedUser(user_id=user_id, email=email)
+    return AuthenticatedUser(user_id=user_id, email=email, email_verified=True)
 
 
 def _domain_team(store: Store, team_id: str, domain: str) -> None:
@@ -165,6 +165,7 @@ class TestCreateThenDiscoverByDomain:
             {
                 "sub": sub,
                 "email": email,
+                "email_verified": True,
                 "aud": "authenticated",
                 "exp": int(time.time()) + 3600,
             },

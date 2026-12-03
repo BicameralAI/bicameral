@@ -281,13 +281,41 @@ fn scopes_from_env_value(value: Option<String>) -> Vec<String> {
 /// or file-based store. Secret values never appear in logs, HTTP
 /// responses, or `ConnectionRegistry`.
 pub trait SecretsStore: Send + Sync {
-    /// Read a secret by source_id and key. Returns `None` if not found.
-    fn read_secret(&self, source_id: &str, key: &str) -> Option<String>;
+    /// Read a secret, distinguishing a genuinely absent record (`Ok(None)`)
+    /// from a store that could not be read (`Err`). Custody records whose
+    /// absence means "start fresh" (Drive provisioning hints, the member
+    /// ACL journal) must use this, never [`SecretsStore::read_secret`].
+    fn read_secret_checked(
+        &self,
+        source_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, SecretReadError>;
+    /// Read a secret by source_id and key. Returns `None` if not found
+    /// **or if the store could not be read**; callers that must tell the
+    /// two apart use [`SecretsStore::read_secret_checked`].
+    fn read_secret(&self, source_id: &str, key: &str) -> Option<String> {
+        self.read_secret_checked(source_id, key).ok().flatten()
+    }
     /// Write a secret by source_id and key.
     fn write_secret(&self, source_id: &str, key: &str, value: &str) -> anyhow::Result<()>;
     /// Delete a secret by source_id and key.
     fn delete_secret(&self, source_id: &str, key: &str) -> anyhow::Result<()>;
 }
+
+/// The secrets store could not be read. The message describes the store
+/// operation only and never contains secret material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SecretReadError {
+    pub message: String,
+}
+
+impl std::fmt::Display for SecretReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for SecretReadError {}
 
 /// In-memory secrets store for testing.
 ///
@@ -304,12 +332,19 @@ impl InMemorySecretsStore {
 }
 
 impl SecretsStore for InMemorySecretsStore {
-    fn read_secret(&self, source_id: &str, key: &str) -> Option<String> {
-        self.secrets
+    fn read_secret_checked(
+        &self,
+        source_id: &str,
+        key: &str,
+    ) -> Result<Option<String>, SecretReadError> {
+        Ok(self
+            .secrets
             .lock()
-            .ok()?
+            .map_err(|_| SecretReadError {
+                message: "in-memory secrets store lock poisoned".into(),
+            })?
             .get(&(source_id.to_string(), key.to_string()))
-            .cloned()
+            .cloned())
     }
 
     fn write_secret(&self, source_id: &str, key: &str, value: &str) -> anyhow::Result<()> {
@@ -501,6 +536,27 @@ impl StoredOAuthToken {
     }
 }
 
+/// The usable stored Google OAuth credential: the canonical
+/// `connection.google / oauth_token` record, else the legacy
+/// `google_drive / oauth_token` alias. A store that cannot be read is an
+/// error, never "absent": the legacy alias (possibly a different account)
+/// is consulted only when the canonical record is genuinely absent or
+/// unusable.
+pub fn read_usable_google_oauth_token(
+    store: &dyn SecretsStore,
+) -> Result<Option<StoredOAuthToken>, SecretReadError> {
+    let usable = |source_id: &str| -> Result<Option<StoredOAuthToken>, SecretReadError> {
+        Ok(store
+            .read_secret_checked(source_id, connection_keys::OAUTH_TOKEN_KEY)?
+            .and_then(|value| parse_stored_oauth_token(&value))
+            .filter(|token| token.is_usable()))
+    };
+    match usable(connection_keys::GOOGLE_SOURCE_ID)? {
+        Some(token) => Ok(Some(token)),
+        None => usable(legacy_aliases::GOOGLE_DRIVE_SOURCE_AUTH),
+    }
+}
+
 /// Parse a stored `oauth_token` secret value without ever panicking.
 ///
 /// Accepts, in order: a v1 envelope; any JSON object exposing a non-empty
@@ -531,6 +587,66 @@ pub fn parse_stored_oauth_token(raw: &str) -> Option<StoredOAuthToken> {
     Some(StoredOAuthToken::LegacyPlain {
         access_token: trimmed.to_string(),
     })
+}
+
+#[cfg(test)]
+mod google_token_read_tests {
+    use super::*;
+
+    /// Canonical record unreadable; legacy alias holds a usable token.
+    struct CanonicalLocked {
+        legacy: InMemorySecretsStore,
+    }
+
+    impl SecretsStore for CanonicalLocked {
+        fn read_secret_checked(
+            &self,
+            source_id: &str,
+            key: &str,
+        ) -> Result<Option<String>, SecretReadError> {
+            if source_id == connection_keys::GOOGLE_SOURCE_ID {
+                return Err(SecretReadError {
+                    message: "locked".into(),
+                });
+            }
+            self.legacy.read_secret_checked(source_id, key)
+        }
+        fn write_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn legacy_store() -> InMemorySecretsStore {
+        let store = InMemorySecretsStore::new();
+        store
+            .write_secret(
+                legacy_aliases::GOOGLE_DRIVE_SOURCE_AUTH,
+                connection_keys::OAUTH_TOKEN_KEY,
+                "legacy-plain-token",
+            )
+            .unwrap();
+        store
+    }
+
+    #[test]
+    fn unreadable_canonical_record_never_falls_back_to_the_legacy_alias() {
+        let store = CanonicalLocked {
+            legacy: legacy_store(),
+        };
+        assert!(read_usable_google_oauth_token(&store).is_err());
+    }
+
+    #[test]
+    fn absent_canonical_record_falls_back_to_the_legacy_alias() {
+        let token = read_usable_google_oauth_token(&legacy_store()).unwrap();
+        assert!(token.is_some());
+        assert!(read_usable_google_oauth_token(&InMemorySecretsStore::new())
+            .unwrap()
+            .is_none());
+    }
 }
 
 #[cfg(test)]

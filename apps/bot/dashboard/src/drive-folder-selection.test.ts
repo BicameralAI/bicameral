@@ -223,7 +223,7 @@ describe("hosted SPA drives the daemon resource-selection flow", () => {
     expect(registrationSource).not.toContain("Google window");
     // Copy matches the Drive consent note in HostedSettings.
     expect(registrationSource.replace(/\s+/g, " ")).toContain(
-      "The only sharing change it makes is to share that folder with your organization.",
+      "The ledger folder has limited access.",
     );
   });
 

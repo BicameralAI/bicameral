@@ -58,9 +58,17 @@ impl KeyringProofSigner {
                 .map_err(|_| ProofSignError::KeyInvalid)
         };
 
+        let unavailable =
+            |error: bicameral_config::SecretReadError| ProofSignError::KeyUnavailable {
+                safe_message: format!("keyring read failed: {error}"),
+            };
+        // Only a genuinely absent key may be generated. An unreadable store
+        // must never mint and write a replacement over an existing key, which
+        // would silently rotate the daemon's signing identity.
         if let Some(stored) = self
             .secrets_store
-            .read_secret(PROOF_SIGNING_SOURCE_ID, PROOF_SIGNING_KEY)
+            .read_secret_checked(PROOF_SIGNING_SOURCE_ID, PROOF_SIGNING_KEY)
+            .map_err(unavailable)?
         {
             return decode(stored);
         }
@@ -77,7 +85,8 @@ impl KeyringProofSigner {
 
         let stored = self
             .secrets_store
-            .read_secret(PROOF_SIGNING_SOURCE_ID, PROOF_SIGNING_KEY)
+            .read_secret_checked(PROOF_SIGNING_SOURCE_ID, PROOF_SIGNING_KEY)
+            .map_err(unavailable)?
             .ok_or_else(|| ProofSignError::KeyUnavailable {
                 safe_message: "keyring readback after generate returned nothing".into(),
             })?;
@@ -184,6 +193,44 @@ pub fn verify_proof_signature(public_key: &[u8], digest32: &[u8; 32], signature_
 mod tests {
     use super::*;
     use bicameral_config::InMemorySecretsStore;
+
+    /// A store that cannot be read and records every write attempt.
+    #[derive(Default)]
+    struct LockedStore {
+        writes: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SecretsStore for LockedStore {
+        fn read_secret_checked(
+            &self,
+            _: &str,
+            _: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            Err(bicameral_config::SecretReadError {
+                message: "keyring locked".into(),
+            })
+        }
+        fn write_secret(&self, _: &str, _: &str, _: &str) -> anyhow::Result<()> {
+            self.writes
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn delete_secret(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unreadable_store_never_mints_a_replacement_key() {
+        let store = Arc::new(LockedStore::default());
+        let signer = KeyringProofSigner::new(store.clone());
+        assert!(matches!(
+            signer.signer_key_id(),
+            Err(ProofSignError::KeyUnavailable { .. })
+        ));
+        assert!(signer.sign(&[0u8; 32]).is_err());
+        assert_eq!(store.writes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
 
     #[test]
     fn generate_once_stable_across_instances() {

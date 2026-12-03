@@ -763,13 +763,26 @@ pub(crate) fn is_plausible_drive_folder_id(folder_id: &str) -> bool {
 ///
 /// The browser transports the descriptor; only the daemon's own validation
 /// makes it usable.
+///
+/// The gateway also stamps the Google account and Shared Drive it
+/// revalidated the folder for. They are returned as the
+/// [`DriveWriteBinding`](crate::drive_api_event_store::DriveWriteBinding) the
+/// create's provider writes are bound to; a stamp without them is
+/// `product_event_store_unvalidated`.
 pub(crate) fn operator_create_route(
     request: &ToolRequest,
     params: &ProductCreateParams,
-) -> Result<crate::project_registry::EventStoreRoute, &'static str> {
+) -> Result<
+    (
+        crate::project_registry::EventStoreRoute,
+        crate::drive_api_event_store::DriveWriteBinding,
+    ),
+    &'static str,
+> {
     use bicameral_api::product_registration::{
         DescriptorValidation, DESCRIPTOR_VALIDATION_METADATA_KEY,
-        VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY,
+        VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY, VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY,
+        VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY,
     };
 
     let Some(descriptor) = &params.event_store_descriptor else {
@@ -790,9 +803,42 @@ pub(crate) fn operator_create_route(
     if validation != DescriptorValidation::Valid || validated_folder != Some(folder_id.as_str()) {
         return Err(OPERATOR_CREATE_DESCRIPTOR_UNVALIDATED);
     }
-    Ok(crate::project_registry::EventStoreRoute::GoogleDriveApi {
-        folder_id: folder_id.clone(),
-    })
+    let drive_id = authority_metadata(
+        &request.authority,
+        VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY,
+    )
+    .filter(|id| is_plausible_drive_folder_id(id));
+    let owner = authority_metadata(
+        &request.authority,
+        VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY,
+    )
+    .filter(|owner| is_plausible_google_account(owner));
+    let (Some(drive_id), Some(owner)) = (drive_id, owner) else {
+        return Err(OPERATOR_CREATE_DESCRIPTOR_UNVALIDATED);
+    };
+    Ok((
+        crate::project_registry::EventStoreRoute::GoogleDriveApi {
+            folder_id: folder_id.clone(),
+        },
+        crate::drive_api_event_store::DriveWriteBinding {
+            drive_id: drive_id.to_string(),
+            owner_google_account: owner.to_string(),
+        },
+    ))
+}
+
+/// A normalized single Google account address: one `@`, non-empty parts,
+/// lowercase, no whitespace or control characters.
+fn is_plausible_google_account(owner: &str) -> bool {
+    let Some((local, domain)) = owner.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && domain.contains('.')
+        && !domain.contains('@')
+        && owner.len() <= 320
+        && owner == owner.to_lowercase()
+        && !owner.chars().any(|c| c.is_whitespace() || c.is_control())
 }
 
 #[cfg(test)]
@@ -895,16 +941,65 @@ mod operator_create_route_tests {
     }
 
     #[test]
+    fn validated_folder_without_a_bound_identity_and_drive_fails_closed() {
+        for (owner, drive) in [
+            (None, Some("drive-1")),
+            (Some("owner@example.com"), None),
+            (Some("Owner@Example.com"), Some("drive-1")),
+            (Some("not-an-email"), Some("drive-1")),
+            (Some("owner@example.com"), Some("../drive")),
+        ] {
+            let mut metadata = vec![
+                (DESCRIPTOR_VALIDATION_METADATA_KEY, "valid"),
+                (VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY, "1AbC_-xyz"),
+            ];
+            if let Some(owner) = owner {
+                metadata.push((
+                    bicameral_api::product_registration::VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY,
+                    owner,
+                ));
+            }
+            if let Some(drive) = drive {
+                metadata.push((
+                    bicameral_api::product_registration::VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY,
+                    drive,
+                ));
+            }
+            let err = operator_create_route(&request(&metadata), &params(google("1AbC_-xyz")))
+                .unwrap_err();
+            assert!(
+                err.starts_with("product_event_store_unvalidated"),
+                "{owner:?} {drive:?} -> {err}"
+            );
+        }
+    }
+
+    #[test]
     fn daemon_validated_descriptor_routes_to_the_google_drive_api_folder() {
         let req = request(&[
             (DESCRIPTOR_VALIDATION_METADATA_KEY, "valid"),
             (VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY, "1AbC_-xyz"),
+            (
+                bicameral_api::product_registration::VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY,
+                "owner@example.com",
+            ),
+            (
+                bicameral_api::product_registration::VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY,
+                "drive-1",
+            ),
         ]);
-        let route = operator_create_route(&req, &params(google("1AbC_-xyz"))).unwrap();
+        let (route, binding) = operator_create_route(&req, &params(google("1AbC_-xyz"))).unwrap();
         assert_eq!(
             route,
             crate::project_registry::EventStoreRoute::GoogleDriveApi {
                 folder_id: "1AbC_-xyz".into()
+            }
+        );
+        assert_eq!(
+            binding,
+            crate::drive_api_event_store::DriveWriteBinding {
+                drive_id: "drive-1".into(),
+                owner_google_account: "owner@example.com".into(),
             }
         );
     }

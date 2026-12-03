@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -50,6 +51,23 @@ def _reset_settings():
             supabase_service_key=None,
             product_creation_proof_verification_keys_json=PROOF_VERIFICATION_KEYS_JSON,
         )
+    )
+
+
+@pytest.fixture(autouse=True)
+def _offline_supabase_auth_user_lookup(monkeypatch):
+    """Keep the server-side Supabase Auth user lookup off the real network.
+
+    By default every lookup fails (treated as unverified, fail-closed). Tests
+    that exercise the lookup install their own ``httpx.MockTransport``.
+    """
+
+    def offline(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("Supabase Auth lookup offline in tests")
+
+    monkeypatch.setattr(
+        "bicameral_cloud.auth.supabase._auth_user_transport",
+        httpx.MockTransport(offline),
     )
 
 
@@ -105,13 +123,22 @@ def seeded_store(store):
     """Store pre-seeded with typical team/user/pairing/session/workspace data."""
     # Users
     member = AuthenticatedUser(
-        user_id=USER_ID, email="member@example.com", display_name="Member"
+        user_id=USER_ID,
+        email="member@example.com",
+        display_name="Member",
+        email_verified=True,
     )
     owner = AuthenticatedUser(
-        user_id=OTHER_USER_ID, email="owner@example.com", display_name="Owner"
+        user_id=OTHER_USER_ID,
+        email="owner@example.com",
+        display_name="Owner",
+        email_verified=True,
     )
     outsider = AuthenticatedUser(
-        user_id=OUTSIDER_USER_ID, email="outsider@example.com", display_name="Outsider"
+        user_id=OUTSIDER_USER_ID,
+        email="outsider@example.com",
+        display_name="Outsider",
+        email_verified=True,
     )
     store.add_user(TOKEN_MEMBER, member)
     store.add_user(TOKEN_OWNER, owner)
