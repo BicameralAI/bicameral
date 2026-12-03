@@ -488,11 +488,14 @@ impl DaemonDispatch {
             // reopenable Product route. Fail closed on absent, malformed, or
             // unvalidated descriptors; the browser can transport a descriptor
             // but never mint one.
-            let mut operator_create_route: Option<crate::project_registry::EventStoreRoute> = None;
+            let mut operator_create_route: Option<(
+                crate::project_registry::EventStoreRoute,
+                crate::drive_api_event_store::DriveWriteBinding,
+            )> = None;
             if self.operator_scoped {
                 if let ToolCommand::ProductCreate(params) = &request.command {
                     match crate::product_creation::operator_create_route(request, params) {
-                        Ok(route) => operator_create_route = Some(route),
+                        Ok(validated) => operator_create_route = Some(validated),
                         Err(rejection) => {
                             return ToolResponse::rejected(request.request_id, rejection.into());
                         }
@@ -562,7 +565,7 @@ impl DaemonDispatch {
                     // readback, and the daemon signer must exist, before any
                     // append. No local, memory, or fixture substrate can
                     // satisfy this path.
-                    Some(route) => {
+                    Some((route, write_binding)) => {
                         let (adapter, confirmed_append) =
                             route.open_for_create_with_drive_transport(create_transport);
                         let Some(confirmed_append) = confirmed_append else {
@@ -579,6 +582,19 @@ impl DaemonDispatch {
                                     .into(),
                             );
                         };
+                        // Bind the provider writes of this create to the
+                        // identity and drive the gateway revalidated, before
+                        // any read or write: a credential replaced, a folder
+                        // moved, limited access lifted or a direct grant
+                        // added since that revalidation refuses the create.
+                        if let Err(error) = confirmed_append.bind_write_identity(write_binding) {
+                            return ToolResponse::rejected(
+                                request.request_id,
+                                format!(
+                                    "product_event_store_binding_failed: the Google Drive storage no longer matches what was validated ({error}); set up storage again and retry product.create with the same idempotency key"
+                                ),
+                            );
+                        }
                         create_commit = Some(crate::product_creation::ProductCreateCommit {
                             confirmed_append,
                             signer,
@@ -607,7 +623,9 @@ impl DaemonDispatch {
                         request,
                         params,
                         response,
-                        operator_create_route.clone(),
+                        operator_create_route
+                            .as_ref()
+                            .map(|(route, _)| route.clone()),
                     ),
                     ToolCommand::ProductPublish(params) => {
                         self.attach_publication_commit_proof(request, params, response)
@@ -2242,6 +2260,16 @@ mod tests {
                     .into(),
                 serde_json::Value::String(folder_id.into()),
             );
+            authority.audit_metadata.insert(
+                bicameral_api::product_registration::VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY
+                    .into(),
+                serde_json::Value::String("owner@example.com".into()),
+            );
+            authority.audit_metadata.insert(
+                bicameral_api::product_registration::VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY
+                    .into(),
+                serde_json::Value::String("drive-1".into()),
+            );
         }
         ToolRequest::new(
             ToolCommand::ProductCreate(ProductCreateParams {
@@ -2320,9 +2348,33 @@ mod tests {
     #[derive(Default)]
     struct RejectingDriveTransport {
         folders: std::sync::Mutex<Vec<String>>,
+        bindings: std::sync::Mutex<Vec<(String, crate::drive_api_event_store::DriveWriteBinding)>>,
+        refuse_binding: bool,
     }
 
     impl DriveApiTransport for RejectingDriveTransport {
+        fn bind_write_identity(
+            &self,
+            folder_id: &str,
+            binding: &crate::drive_api_event_store::DriveWriteBinding,
+        ) -> Result<(), DriveTransportError> {
+            assert!(
+                self.folders.lock().unwrap().is_empty(),
+                "binding precedes every provider read"
+            );
+            self.bindings
+                .lock()
+                .unwrap()
+                .push((folder_id.into(), binding.clone()));
+            if self.refuse_binding {
+                return Err(DriveTransportError::new(
+                    DriveTransportErrorKind::Authentication,
+                    "The connected Google account is not the validated account.",
+                ));
+            }
+            Ok(())
+        }
+
         fn list_children(
             &self,
             folder_id: &str,
@@ -2372,6 +2424,17 @@ mod tests {
         // The guard is satisfied and the create is dispatched against the
         // real Drive adapter. The test-owned transport rejects replay before
         // append, regardless of operator credentials or ambient OAuth config.
+        assert_eq!(
+            *transport.bindings.lock().unwrap(),
+            [(
+                "1FolderAbc".to_string(),
+                crate::drive_api_event_store::DriveWriteBinding {
+                    drive_id: "drive-1".into(),
+                    owner_google_account: "owner@example.com".into(),
+                }
+            )],
+            "the create's writes are bound to the revalidated identity first"
+        );
         assert_eq!(*transport.folders.lock().unwrap(), ["1FolderAbc"]);
         let message = response.message.clone().unwrap_or_default();
         assert!(
@@ -2396,6 +2459,42 @@ mod tests {
             .list()
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn operator_daemon_refuses_a_create_whose_write_binding_fails() {
+        // Credential swapped, folder moved or ACL drifted between the
+        // gateway's revalidation and the write: no replay, no write, no route.
+        let transport = Arc::new(RejectingDriveTransport {
+            refuse_binding: true,
+            ..Default::default()
+        });
+        let dispatch = operator_create_dispatch();
+        let response = dispatch.dispatch_with_create_transport(
+            &operator_create_request(google_descriptor("1FolderAbc"), Some("1FolderAbc")),
+            None,
+            Some(transport.clone()),
+        );
+        assert_eq!(
+            response.status,
+            bicameral_api::tool_request::ToolResponseStatus::Rejected
+        );
+        let message = response.message.clone().unwrap_or_default();
+        assert!(
+            message.starts_with("product_event_store_binding_failed"),
+            "{message}"
+        );
+        assert_eq!(transport.bindings.lock().unwrap().len(), 1);
+        assert!(transport.folders.lock().unwrap().is_empty());
+        assert!(dispatch
+            .project_router
+            .as_ref()
+            .unwrap()
+            .store()
+            .list()
+            .unwrap()
+            .is_empty());
+        assert!(dispatch.adapter.replay().unwrap().is_empty());
     }
 
     #[test]

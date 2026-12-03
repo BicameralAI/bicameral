@@ -59,6 +59,20 @@ pub const DESCRIPTOR_VALIDATION_METADATA_KEY: &str = "setup_descriptor_validatio
 pub const VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY: &str =
     "setup_validated_event_store_folder_id";
 
+/// Daemon-derived audit-metadata key carrying the normalized Google account
+/// that the daemon revalidated the folder for, immediately before dispatch.
+/// Operator-scoped `product.create` binds its provider writes to this
+/// identity: the write path confirms that the credential it will actually use
+/// belongs to this account and fails closed otherwise.
+pub const VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY: &str =
+    "setup_validated_event_store_owner_google_account";
+
+/// Daemon-derived audit-metadata key carrying the Shared Drive id that the
+/// validated folder belongs to. The write path re-confirms that the folder is
+/// still in exactly this drive, with limited access, before its first write.
+pub const VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY: &str =
+    "setup_validated_event_store_drive_id";
+
 // ---------------------------------------------------------------------------
 // Daemon-derived setup facts
 // ---------------------------------------------------------------------------

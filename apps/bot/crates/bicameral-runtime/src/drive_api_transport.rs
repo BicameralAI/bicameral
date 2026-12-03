@@ -330,6 +330,13 @@ pub struct HttpDriveApiTransport {
     token_provider: Arc<dyn DriveAccessTokenProvider>,
     api_base: String,
     client: OnceLock<reqwest::blocking::Client>,
+    /// Set by [`DriveApiTransport::bind_write_identity`]: the exact access
+    /// token whose identity and folder scope were just verified. Once set,
+    /// every request uses it instead of re-reading the credential store, so
+    /// a credential replaced after the check cannot redirect the write. If
+    /// it expires mid-operation the provider rejects it and the write fails
+    /// closed; it is never silently swapped for a fresh credential.
+    bound_token: std::sync::Mutex<Option<String>>,
 }
 
 impl HttpDriveApiTransport {
@@ -338,7 +345,120 @@ impl HttpDriveApiTransport {
             token_provider,
             api_base: DEFAULT_API_BASE.to_string(),
             client: OnceLock::new(),
+            bound_token: std::sync::Mutex::new(None),
         }
+    }
+
+    /// The token for the next request: the bound one when a write binding
+    /// is in force, otherwise the provider's current credential.
+    fn access_token(&self) -> Result<String, DriveTransportError> {
+        let bound = self
+            .bound_token
+            .lock()
+            .map_err(|_| auth_error("Google Drive write binding state is poisoned."))?;
+        match bound.as_ref() {
+            Some(token) => Ok(token.clone()),
+            None => self.token_provider.access_token(),
+        }
+    }
+
+    /// Exact folder identity and scope for a bound write.
+    fn confirm_bound_folder(
+        &self,
+        access_token: &str,
+        folder_id: &str,
+        drive_id: &str,
+    ) -> Result<(), DriveTransportError> {
+        let url = format!(
+            "{}/drive/v3/files/{}?supportsAllDrives=true\
+             &fields=id,mimeType,trashed,driveId,inheritedPermissionsDisabled",
+            self.api_base,
+            urlencode(folder_id)
+        );
+        let json = self.get_json(url, access_token.to_string())?;
+        let scope_changed = |message: &str| {
+            Err(DriveTransportError::new(
+                DriveTransportErrorKind::Conflict,
+                message.to_string(),
+            ))
+        };
+        if json["id"].as_str() != Some(folder_id)
+            || json["mimeType"].as_str() != Some("application/vnd.google-apps.folder")
+        {
+            return scope_changed("The event-store folder is not the folder that was validated.");
+        }
+        if json["trashed"].as_bool() != Some(false) {
+            return scope_changed(
+                "The event-store folder is in the trash or its state is unknown.",
+            );
+        }
+        if json["driveId"].as_str() != Some(drive_id) {
+            return scope_changed(
+                "The event-store folder is no longer in the validated shared drive.",
+            );
+        }
+        if json["inheritedPermissionsDisabled"].as_bool() != Some(true) {
+            return scope_changed("The event-store folder no longer has limited access.");
+        }
+        Ok(())
+    }
+
+    /// Every permission on the folder: inherited entries (Shared Drive
+    /// membership and organizers) are allowed; a direct entry must be the
+    /// owner's own user permission. Malformed entries, origins or
+    /// pagination fail closed.
+    fn confirm_bound_folder_permissions(
+        &self,
+        access_token: &str,
+        folder_id: &str,
+        owner: &str,
+    ) -> Result<(), DriveTransportError> {
+        let mut page_token: Option<String> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..PERMISSION_PAGE_BUDGET {
+            let mut url = format!(
+                "{}/drive/v3/files/{}/permissions?supportsAllDrives=true&pageSize=100\
+                 &fields=nextPageToken,permissions(type,role,emailAddress,permissionDetails(inherited))",
+                self.api_base,
+                urlencode(folder_id)
+            );
+            if let Some(token) = &page_token {
+                url.push_str(&format!("&pageToken={}", urlencode(token)));
+            }
+            let page = self.get_json(url, access_token.to_string())?;
+            let permissions = page["permissions"]
+                .as_array()
+                .ok_or_else(|| invalid("Google Drive did not enumerate folder permissions."))?;
+            for permission in permissions {
+                let details = permission["permissionDetails"]
+                    .as_array()
+                    .filter(|details| !details.is_empty())
+                    .ok_or_else(|| invalid("Google Drive omitted folder permission origins."))?;
+                if details.iter().any(|d| d["inherited"].as_bool().is_none()) {
+                    return Err(invalid("Google Drive omitted folder permission origins."));
+                }
+                let direct = details
+                    .iter()
+                    .any(|d| d["inherited"].as_bool() == Some(false));
+                let is_owner = permission["type"].as_str() == Some("user")
+                    && permission["emailAddress"]
+                        .as_str()
+                        .is_some_and(|email| email.trim().eq_ignore_ascii_case(owner));
+                if direct && !is_owner {
+                    return Err(DriveTransportError::new(
+                        DriveTransportErrorKind::Conflict,
+                        "The event-store folder has a direct permission that was not validated.",
+                    ));
+                }
+            }
+            match Self::next_page_token(&page, &mut seen)? {
+                Some(token) => page_token = Some(token),
+                None => return Ok(()),
+            }
+        }
+        Err(invalid(
+            "Google Drive permission enumeration exceeded the safety limit.",
+        ))
     }
 
     /// Test seam: point every request at a deterministic host.
@@ -470,7 +590,7 @@ impl HttpDriveApiTransport {
     }
 
     fn list_with_query(&self, query: &str) -> Result<Vec<DriveRemoteObject>, DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        let access_token = self.access_token()?;
         let mut objects = Vec::new();
         let mut page_token: Option<String> = None;
         let mut seen_tokens = std::collections::BTreeSet::new();
@@ -527,7 +647,7 @@ impl DriveApiTransport for HttpDriveApiTransport {
         name: &str,
         body: &[u8],
     ) -> Result<DriveRemoteObject, DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        let access_token = self.access_token()?;
         let metadata = serde_json::json!({
             "name": name,
             "parents": [folder_id],
@@ -588,7 +708,7 @@ impl DriveApiTransport for HttpDriveApiTransport {
     }
 
     fn download_file(&self, file_id: &str) -> Result<Vec<u8>, DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        let access_token = self.access_token()?;
         let url = format!(
             "{}/drive/v3/files/{}?alt=media&supportsAllDrives=true",
             self.api_base, file_id
@@ -626,7 +746,7 @@ impl DriveApiTransport for HttpDriveApiTransport {
     }
 
     fn probe_folder(&self, folder_id: &str) -> Result<(), DriveTransportError> {
-        let access_token = self.token_provider.access_token()?;
+        let access_token = self.access_token()?;
         let url = format!(
             "{}/drive/v3/files/{}?supportsAllDrives=true\
              &fields=id,mimeType,trashed,capabilities/canAddChildren",
@@ -679,11 +799,57 @@ impl DriveApiTransport for HttpDriveApiTransport {
         }
         Ok(())
     }
+
+    fn bind_write_identity(
+        &self,
+        folder_id: &str,
+        binding: &crate::drive_api_event_store::DriveWriteBinding,
+    ) -> Result<(), DriveTransportError> {
+        let expected = binding.owner_google_account.trim();
+        if expected.is_empty() || binding.drive_id.trim().is_empty() {
+            return Err(auth_error(
+                "The validated Google Drive write binding is incomplete.",
+            ));
+        }
+        let mut bound = self
+            .bound_token
+            .lock()
+            .map_err(|_| auth_error("Google Drive write binding state is poisoned."))?;
+        if bound.is_some() {
+            return Err(DriveTransportError::new(
+                DriveTransportErrorKind::Conflict,
+                "This Google Drive transport is already bound to a write.",
+            ));
+        }
+        // The token checked here is the token every later request uses.
+        let access_token = self.token_provider.access_token()?;
+        let about = self.get_json(
+            format!("{}/drive/v3/about?fields=user(emailAddress)", self.api_base),
+            access_token.clone(),
+        )?;
+        let current = about["user"]["emailAddress"].as_str().map(str::trim);
+        if !current.is_some_and(|email| !email.is_empty() && email.eq_ignore_ascii_case(expected)) {
+            return Err(auth_error(
+                "The connected Google account is not the account Drive storage was validated \
+                 for. Set up storage again.",
+            ));
+        }
+        self.confirm_bound_folder(&access_token, folder_id, &binding.drive_id)?;
+        self.confirm_bound_folder_permissions(&access_token, folder_id, expected)?;
+        // Limited access looks the same to the enumeration whether or not it
+        // was just re-enabled; confirm the flag again after it.
+        self.confirm_bound_folder(&access_token, folder_id, &binding.drive_id)?;
+        *bound = Some(access_token);
+        Ok(())
+    }
 }
 
 /// Upper bound on listing pages read for one replay or discovery query
 /// (1000 items per page).
 const LISTING_PAGE_BUDGET: usize = 1_000;
+
+/// Upper bound on permission pages read when binding a write (100 per page).
+const PERMISSION_PAGE_BUDGET: usize = 50;
 
 /// Compose the production Drive event store from validated authority.
 ///

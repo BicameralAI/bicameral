@@ -90,6 +90,37 @@ pub trait DriveApiTransport: Send + Sync {
 
     /// Verify that the selected folder and current credential are reachable.
     fn probe_folder(&self, folder_id: &str) -> Result<(), DriveTransportError>;
+
+    /// Bind every later call on this transport to the identity and scope the
+    /// daemon validated for this write: the credential the transport will use
+    /// must belong to `binding.owner_google_account`, and `folder_id` must be
+    /// exactly a non-trashed folder in `binding.drive_id` with limited access
+    /// and no direct permission other than that owner. On success the
+    /// transport keeps using that same credential, so a credential replaced
+    /// afterwards cannot redirect the write. Called once, before any read or
+    /// write of the create.
+    ///
+    /// The default refuses: a transport that cannot bind fails closed.
+    fn bind_write_identity(
+        &self,
+        _folder_id: &str,
+        _binding: &DriveWriteBinding,
+    ) -> Result<(), DriveTransportError> {
+        Err(DriveTransportError::new(
+            DriveTransportErrorKind::Authentication,
+            "This Google Drive transport cannot bind writes to the validated identity.",
+        ))
+    }
+}
+
+/// Identity and scope the daemon revalidated for a canonical create, carried
+/// from daemon-derived authority to the provider write path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DriveWriteBinding {
+    /// Shared Drive the folder must be in.
+    pub drive_id: String,
+    /// Normalized Google account whose credential must perform the write.
+    pub owner_google_account: String,
 }
 
 /// Exact provider confirmation witness produced only after remote readback.
@@ -127,6 +158,13 @@ impl DriveApiAdapter {
             folder_id,
             transport,
         })
+    }
+
+    /// Bind this adapter's transport to `binding` before any read or write.
+    pub fn bind_write_identity(&self, binding: &DriveWriteBinding) -> Result<(), EventStoreError> {
+        self.transport
+            .bind_write_identity(&self.folder_id, binding)
+            .map_err(map_transport_error)
     }
 
     /// Append one event and return exact remote confirmation.
@@ -248,9 +286,16 @@ pub trait ConfirmedAppend: Send + Sync {
         &self,
         entry: &EventStoreEntry,
     ) -> Result<DriveAppendConfirmation, EventStoreError>;
+
+    /// See [`DriveApiTransport::bind_write_identity`].
+    fn bind_write_identity(&self, binding: &DriveWriteBinding) -> Result<(), EventStoreError>;
 }
 
 impl ConfirmedAppend for DriveApiAdapter {
+    fn bind_write_identity(&self, binding: &DriveWriteBinding) -> Result<(), EventStoreError> {
+        DriveApiAdapter::bind_write_identity(self, binding)
+    }
+
     fn append_confirmed_entry(
         &self,
         entry: &EventStoreEntry,

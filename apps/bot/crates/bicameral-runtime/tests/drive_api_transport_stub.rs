@@ -25,6 +25,7 @@ struct RecordedRequest {
     method: String,
     path_and_query: String,
     content_type: Option<String>,
+    authorization: Option<String>,
     body: Vec<u8>,
 }
 
@@ -126,6 +127,12 @@ fn read_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
         .and_then(|line| line.split_once(':'))
         .map(|(_, value)| value.trim().to_string());
 
+    let authorization = headers
+        .lines()
+        .find(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+        .and_then(|line| line.split_once(':'))
+        .map(|(_, value)| value.trim().to_string());
+
     let mut body = buffer[header_end..].to_vec();
     while body.len() < content_length {
         let read = stream.read(&mut chunk).unwrap();
@@ -138,6 +145,7 @@ fn read_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
         method,
         path_and_query,
         content_type,
+        authorization,
         body,
     }
 }
@@ -1025,4 +1033,240 @@ fn production_composition_requires_folder_authority() {
     // construction; the composition function never invents one.
     let result = production_drive_event_store("  ", Arc::new(InMemorySecretsStore::new()), None);
     assert!(result.is_err());
+}
+
+// ── Write binding (validation-to-write gap) ───────────────────────
+
+/// Yields the queued tokens in order, repeating the last: models the stored
+/// credential being replaced between two reads.
+struct SwappingTokens {
+    tokens: Mutex<std::collections::VecDeque<String>>,
+    reads: std::sync::atomic::AtomicUsize,
+}
+
+impl SwappingTokens {
+    fn new(tokens: &[&str]) -> Arc<Self> {
+        Arc::new(Self {
+            tokens: Mutex::new(tokens.iter().map(|t| t.to_string()).collect()),
+            reads: std::sync::atomic::AtomicUsize::new(0),
+        })
+    }
+}
+
+impl DriveAccessTokenProvider for SwappingTokens {
+    fn access_token(&self) -> Result<String, DriveTransportError> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        let mut tokens = self.tokens.lock().unwrap();
+        if tokens.len() > 1 {
+            Ok(tokens.pop_front().unwrap())
+        } else {
+            Ok(tokens.front().cloned().unwrap())
+        }
+    }
+}
+
+const BOUND_FOLDER: &str = "folder-1";
+
+/// Provider state the binding stub serves. `owner_token` is the only token
+/// Google attributes to the owner; any other token is a different account.
+#[derive(Clone)]
+struct BindingWorld {
+    folder: serde_json::Value,
+    permissions: serde_json::Value,
+}
+
+impl BindingWorld {
+    fn healthy() -> Self {
+        Self {
+            folder: serde_json::json!({
+                "id": BOUND_FOLDER,
+                "mimeType": "application/vnd.google-apps.folder",
+                "trashed": false,
+                "driveId": "drive-1",
+                "inheritedPermissionsDisabled": true,
+                "capabilities": {"canAddChildren": true}
+            }),
+            permissions: serde_json::json!({"permissions": [
+                {"type": "user", "role": "organizer", "emailAddress": "owner@example.com",
+                 "permissionDetails": [{"inherited": true}]},
+                {"type": "user", "role": "writer", "emailAddress": "Owner@Example.com",
+                 "permissionDetails": [{"inherited": false}]}
+            ]}),
+        }
+    }
+}
+
+fn binding_server(world: BindingWorld) -> StubServer {
+    StubServer::start(Box::new(move |request: &RecordedRequest| {
+        let path = request.path_and_query.as_str();
+        let body = if path.starts_with("/drive/v3/about") {
+            let email = if request.authorization.as_deref() == Some("Bearer tok-owner") {
+                "owner@example.com"
+            } else {
+                "attacker@example.com"
+            };
+            serde_json::json!({"user": {"emailAddress": email}})
+        } else if path.starts_with(&format!("/drive/v3/files/{BOUND_FOLDER}/permissions")) {
+            world.permissions.clone()
+        } else if path.starts_with(&format!("/drive/v3/files/{BOUND_FOLDER}")) {
+            world.folder.clone()
+        } else if path.starts_with("/drive/v3/files?") {
+            serde_json::json!({"files": []})
+        } else {
+            return (404, b"{}".to_vec());
+        };
+        (200, serde_json::to_vec(&body).unwrap())
+    }))
+}
+
+fn owner_binding() -> bicameral_runtime::drive_api_event_store::DriveWriteBinding {
+    bicameral_runtime::drive_api_event_store::DriveWriteBinding {
+        drive_id: "drive-1".into(),
+        owner_google_account: "owner@example.com".into(),
+    }
+}
+
+#[test]
+fn write_binding_pins_the_verified_credential_for_every_later_request() {
+    let server = binding_server(BindingWorld::healthy());
+    // The stored credential is replaced right after the binding check.
+    let tokens = SwappingTokens::new(&["tok-owner", "tok-attacker"]);
+    let transport = HttpDriveApiTransport::new(tokens.clone()).with_api_base(&server.base_url);
+    transport
+        .bind_write_identity(BOUND_FOLDER, &owner_binding())
+        .unwrap();
+    transport.probe_folder(BOUND_FOLDER).unwrap();
+    transport.list_children(BOUND_FOLDER).unwrap();
+
+    assert_eq!(
+        tokens.reads.load(Ordering::SeqCst),
+        1,
+        "after binding the credential store is not read again"
+    );
+    let recorded = server.recorded();
+    assert!(recorded.len() >= 6, "{recorded:?}");
+    assert!(
+        recorded
+            .iter()
+            .all(|r| r.authorization.as_deref() == Some("Bearer tok-owner")),
+        "every request, including those after the swap, uses the verified token"
+    );
+    assert!(
+        transport
+            .bind_write_identity(BOUND_FOLDER, &owner_binding())
+            .is_err(),
+        "a transport binds once"
+    );
+}
+
+#[test]
+fn write_binding_refuses_a_credential_for_another_account() {
+    let server = binding_server(BindingWorld::healthy());
+    let tokens = SwappingTokens::new(&["tok-attacker"]);
+    let transport = HttpDriveApiTransport::new(tokens).with_api_base(&server.base_url);
+    let error = transport
+        .bind_write_identity(BOUND_FOLDER, &owner_binding())
+        .unwrap_err();
+    assert_eq!(error.kind, DriveTransportErrorKind::Authentication);
+    // Only the identity check was made; nothing about the folder was read.
+    let recorded = server.recorded();
+    assert_eq!(recorded.len(), 1);
+    assert!(recorded[0].path_and_query.starts_with("/drive/v3/about"));
+}
+
+#[test]
+fn write_binding_refuses_scope_or_acl_drift() {
+    let healthy = BindingWorld::healthy();
+    let with_folder = |patch: serde_json::Value| {
+        let mut world = healthy.clone();
+        for (key, value) in patch.as_object().unwrap() {
+            if value.is_null() {
+                world.folder.as_object_mut().unwrap().remove(key);
+            } else {
+                world.folder[key] = value.clone();
+            }
+        }
+        world
+    };
+    let with_permissions = |permissions: serde_json::Value| BindingWorld {
+        permissions: serde_json::json!({"permissions": permissions}),
+        ..healthy.clone()
+    };
+    let cases = vec![
+        (
+            "moved to another drive",
+            with_folder(serde_json::json!({"driveId": "drive-2"})),
+        ),
+        (
+            "drive unreported",
+            with_folder(serde_json::json!({"driveId": null})),
+        ),
+        (
+            "limited access lifted",
+            with_folder(serde_json::json!({"inheritedPermissionsDisabled": false})),
+        ),
+        (
+            "limited access unreported",
+            with_folder(serde_json::json!({"inheritedPermissionsDisabled": null})),
+        ),
+        ("trashed", with_folder(serde_json::json!({"trashed": true}))),
+        (
+            "trash state unreported",
+            with_folder(serde_json::json!({"trashed": null})),
+        ),
+        (
+            "different resource",
+            with_folder(serde_json::json!({"id": "folder-2"})),
+        ),
+        (
+            "not a folder",
+            with_folder(serde_json::json!({"mimeType": "application/json"})),
+        ),
+        (
+            "direct grant to someone else",
+            with_permissions(serde_json::json!([
+                {"type": "user", "role": "reader", "emailAddress": "outsider@example.com",
+                 "permissionDetails": [{"inherited": false}]}
+            ])),
+        ),
+        (
+            "direct domain grant",
+            with_permissions(serde_json::json!([
+                {"type": "domain", "role": "reader", "domain": "example.com",
+                 "permissionDetails": [{"inherited": false}]}
+            ])),
+        ),
+        (
+            "origin unreported",
+            with_permissions(serde_json::json!([
+                {"type": "user", "role": "reader", "emailAddress": "owner@example.com"}
+            ])),
+        ),
+        (
+            "listing unreadable",
+            BindingWorld {
+                permissions: serde_json::json!({}),
+                ..healthy.clone()
+            },
+        ),
+    ];
+    for (name, world) in cases {
+        let server = binding_server(world);
+        let transport = HttpDriveApiTransport::new(SwappingTokens::new(&["tok-owner"]))
+            .with_api_base(&server.base_url);
+        assert!(
+            transport
+                .bind_write_identity(BOUND_FOLDER, &owner_binding())
+                .is_err(),
+            "{name}"
+        );
+        // A refused binding leaves the transport unbound: the next attempt
+        // checks again from the credential store.
+        assert!(
+            transport
+                .bind_write_identity(BOUND_FOLDER, &owner_binding())
+                .is_err(),
+            "{name}: still refused on retry"
+        );
+    }
 }

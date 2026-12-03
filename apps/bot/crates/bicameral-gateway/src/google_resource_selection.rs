@@ -195,6 +195,10 @@ pub struct ResourceSelectionSession {
     /// Normalized Google account that owns the provisioned storage; set
     /// only together with a `Ready` outcome.
     pub owner_google_account: Option<String>,
+    /// Idempotency key of the `product.create` this `Ready` selection was
+    /// first validated for. A selection authorizes one Product: retries of
+    /// that same create may reuse it, a different create may not.
+    pub claimed_by_create: Option<String>,
 }
 
 impl ResourceSelectionSession {
@@ -338,14 +342,26 @@ pub enum EventStoreFolderValidation {
     /// caller. Nothing is stamped and the runtime fails closed.
     NoMatchingSelection,
     /// The selection was found and the folder revalidated with the provider
-    /// for the same Google identity, just now.
-    Validated(String),
+    /// for the same Google identity, just now, and the selection is claimed
+    /// by this create. The runtime binds its provider writes to these facts.
+    Validated(ValidatedEventStoreFolder),
     /// The selection was found but revalidation failed. The create must be
     /// refused with this typed state and safe message.
     Refused {
         state: ProviderResourceState,
         message: String,
     },
+}
+
+/// Facts the daemon revalidated for a hosted `product.create`, stamped into
+/// daemon-derived authority so the runtime can bind the actual provider
+/// writes to them (see `bicameral_runtime::drive_api_transport`'s
+/// write-bound token provider).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedEventStoreFolder {
+    pub folder_id: String,
+    pub drive_id: String,
+    pub owner_google_account: String,
 }
 
 /// The live `Ready` selection for `folder_id` that belongs to `bridge`,
@@ -356,21 +372,9 @@ pub async fn ready_selection_for(
     bridge: &crate::state::HostedBridgePairingSession,
     folder_id: &str,
 ) -> Option<(ProviderResourceDescriptor, String)> {
-    let now = Utc::now();
-    let sessions = state.resource_selection_sessions.read().await;
-    sessions.values().find_map(
-        |session| match (&session.outcome, &session.owner_google_account) {
-            (SelectionOutcome::Ready(descriptor), Some(owner))
-                if !session.is_expired(now)
-                    && session.is_bound_to(bridge)
-                    && descriptor.provider == "google"
-                    && descriptor.folder_id == folder_id =>
-            {
-                Some((descriptor.clone(), owner.clone()))
-            }
-            _ => None,
-        },
-    )
+    ready_selection_session_for(state, bridge, folder_id)
+        .await
+        .map(|(_, descriptor, owner, _)| (descriptor, owner))
 }
 
 /// Decide whether a hosted `product.create` may carry its Google Drive
@@ -399,12 +403,18 @@ pub async fn validated_event_store_folder(
     else {
         return EventStoreFolderValidation::NotRequested;
     };
-    let Some((descriptor, owner)) = ready_selection_for(state, bridge, folder_id).await else {
+    let Some((session_id, descriptor, owner, claimed_by)) =
+        ready_selection_session_for(state, bridge, folder_id).await
+    else {
         return EventStoreFolderValidation::NoMatchingSelection;
     };
     let refused = |(state, message): (ProviderResourceState, String)| {
         EventStoreFolderValidation::Refused { state, message }
     };
+    let create_key = params.idempotency_key.as_str();
+    if claimed_by.as_deref().is_some_and(|key| key != create_key) {
+        return refused(selection_already_used());
+    }
     let access_token = match crate::routes::google_drive_access_token(state).await {
         Ok(token) => token,
         Err(_) => {
@@ -415,6 +425,12 @@ pub async fn validated_event_store_folder(
                     .into(),
             ))
         }
+    };
+    let Some(drive_id) = descriptor.drive_id.clone().filter(|id| !id.is_empty()) else {
+        return refused((
+            ProviderResourceState::NotReady,
+            "The ledger folder is not in the Bicameral shared drive.".into(),
+        ));
     };
     // Serialize with provisioning and other Drive ACL work on this daemon.
     let _single_flight = state.drive_provisioning_lock.lock().await;
@@ -427,9 +443,68 @@ pub async fn validated_event_store_folder(
     )
     .await
     {
-        Ok(()) => EventStoreFolderValidation::Validated(folder_id.clone()),
-        Err(refusal) => refused(refusal),
+        Ok(()) => {}
+        Err(refusal) => return refused(refusal),
     }
+    // Claim the selection for this create while still holding the Drive
+    // lock, so two different creates cannot both be authorized by it. The
+    // session is re-read: it must still be the same live, bound selection.
+    let now = Utc::now();
+    let mut sessions = state.resource_selection_sessions.write().await;
+    let Some(session) = sessions.get_mut(&session_id).filter(|session| {
+        !session.is_expired(now)
+            && session.is_bound_to(bridge)
+            && session.owner_google_account.as_deref() == Some(owner.as_str())
+            && matches!(&session.outcome, SelectionOutcome::Ready(d) if *d == descriptor)
+    }) else {
+        return EventStoreFolderValidation::NoMatchingSelection;
+    };
+    match &session.claimed_by_create {
+        Some(key) if key != create_key => return refused(selection_already_used()),
+        _ => session.claimed_by_create = Some(create_key.to_string()),
+    }
+    EventStoreFolderValidation::Validated(ValidatedEventStoreFolder {
+        folder_id: folder_id.clone(),
+        drive_id,
+        owner_google_account: owner,
+    })
+}
+
+fn selection_already_used() -> (ProviderResourceState, String) {
+    (
+        ProviderResourceState::ActionNeeded,
+        "This Drive storage setup was already used to create another Product. Set up storage \
+         again for a new Product."
+            .into(),
+    )
+}
+
+/// [`ready_selection_for`], also returning the session id and its claim.
+async fn ready_selection_session_for(
+    state: &AppState,
+    bridge: &crate::state::HostedBridgePairingSession,
+    folder_id: &str,
+) -> Option<(String, ProviderResourceDescriptor, String, Option<String>)> {
+    let now = Utc::now();
+    let sessions = state.resource_selection_sessions.read().await;
+    sessions.values().find_map(
+        |session| match (&session.outcome, &session.owner_google_account) {
+            (SelectionOutcome::Ready(descriptor), Some(owner))
+                if !session.is_expired(now)
+                    && session.is_bound_to(bridge)
+                    && descriptor.provider == "google"
+                    && descriptor.folder_id == folder_id =>
+            {
+                Some((
+                    session.session_id.clone(),
+                    descriptor.clone(),
+                    owner.clone(),
+                    session.claimed_by_create.clone(),
+                ))
+            }
+            _ => None,
+        },
+    )
 }
 
 // ── HTTP surface ──────────────────────────────────────────────────
@@ -616,6 +691,7 @@ async fn resource_selection_start(
                 bridge_session_token: bridge.session_token.clone(),
                 cloud_account_id: bridge.cloud_account_id.clone(),
                 owner_google_account: None,
+                claimed_by_create: None,
             },
         );
     }
@@ -837,6 +913,7 @@ mod tests {
             bridge_session_token: SESSION_BRIDGE_TOKEN.into(),
             cloud_account_id: SESSION_ACCOUNT.into(),
             owner_google_account: None,
+            claimed_by_create: None,
         }
     }
 
@@ -874,9 +951,16 @@ mod tests {
     }
 
     fn create_command(folder_id: Option<&str>) -> bicameral_api::tool_request::ToolCommand {
+        create_command_with_key(folder_id, "k")
+    }
+
+    fn create_command_with_key(
+        folder_id: Option<&str>,
+        idempotency_key: &str,
+    ) -> bicameral_api::tool_request::ToolCommand {
         bicameral_api::tool_request::ToolCommand::ProductCreate(
             bicameral_api::product_creation::ProductCreateParams {
-                idempotency_key: "k".into(),
+                idempotency_key: idempotency_key.into(),
                 product_display_name: "P".into(),
                 event_store_descriptor: folder_id.map(|id| {
                     bicameral_api::product_creation::ProductEventStoreDescriptor::Google {
@@ -890,6 +974,18 @@ mod tests {
                 required_connection: None,
             },
         )
+    }
+
+    #[track_caller]
+    fn assert_validated(outcome: EventStoreFolderValidation, folder_id: &str) {
+        match outcome {
+            EventStoreFolderValidation::Validated(validated) => {
+                assert_eq!(validated.folder_id, folder_id);
+                assert!(!validated.drive_id.is_empty());
+                assert_eq!(validated.owner_google_account, "owner@example.com");
+            }
+            other => panic!("expected Validated({folder_id}), got {other:?}"),
+        }
     }
 
     async fn state_with_session(session: ResourceSelectionSession) -> AppState {
@@ -1314,14 +1410,14 @@ mod tests {
 
         // Downstream contract is unchanged: product.create is stamped for
         // exactly the folder the daemon provisioned and validated.
-        assert_eq!(
+        assert_validated(
             validated_event_store_folder(
                 &state,
                 &paired_bridge(&state).await,
-                &create_command(Some("ledger-folder-1"))
+                &create_command(Some("ledger-folder-1")),
             )
             .await,
-            EventStoreFolderValidation::Validated("ledger-folder-1".to_string())
+            "ledger-folder-1",
         );
         assert_eq!(
             validated_event_store_folder(
@@ -1689,14 +1785,14 @@ mod tests {
 
         let projection = settle(&app, session_id).await;
         assert_eq!(projection["state"], "ready");
-        assert_eq!(
+        assert_validated(
             validated_event_store_folder(
                 &state,
                 &paired_bridge(&state).await,
-                &create_command(Some("ledger-folder-1"))
+                &create_command(Some("ledger-folder-1")),
             )
             .await,
-            EventStoreFolderValidation::Validated("ledger-folder-1".to_string())
+            "ledger-folder-1",
         );
     }
 
@@ -1834,14 +1930,14 @@ mod tests {
         let provisioner = Arc::new(ScriptedProvisioner::workspace());
         let state = ready_state(provisioner.clone()).await;
         let before = provisioner.calls().len();
-        assert_eq!(
+        assert_validated(
             validated_event_store_folder(
                 &state,
                 &paired_bridge(&state).await,
-                &create_command(Some("ledger-folder-1"))
+                &create_command(Some("ledger-folder-1")),
             )
             .await,
-            EventStoreFolderValidation::Validated("ledger-folder-1".into())
+            "ledger-folder-1",
         );
         let revalidation = provisioner.calls()[before..].to_vec();
         assert_eq!(revalidation.first(), Some(&Call::Account));
@@ -1853,6 +1949,74 @@ mod tests {
             drive_id: "created-drive-1".into(),
             owner_email: "owner@example.com".into(),
         }));
+    }
+
+    #[tokio::test]
+    async fn a_ready_selection_authorizes_one_product_create_and_its_retries() {
+        let provisioner = Arc::new(ScriptedProvisioner::workspace());
+        let state = ready_state(provisioner.clone()).await;
+        let bridge = paired_bridge(&state).await;
+        let validate = |key: &'static str| {
+            let state = state.clone();
+            let bridge = bridge.clone();
+            async move {
+                validated_event_store_folder(
+                    &state,
+                    &bridge,
+                    &create_command_with_key(Some("ledger-folder-1"), key),
+                )
+                .await
+            }
+        };
+        assert_validated(validate("create-1").await, "ledger-folder-1");
+        // A retry of the same create (same idempotency key) is revalidated
+        // and allowed again.
+        let before = provisioner.calls().len();
+        assert_validated(validate("create-1").await, "ledger-folder-1");
+        assert!(provisioner.calls().len() > before, "a retry is revalidated");
+        // A different create cannot reuse the selection, and is refused
+        // before any provider call.
+        let before = provisioner.calls().len();
+        assert!(matches!(
+            validate("create-2").await,
+            EventStoreFolderValidation::Refused {
+                state: ProviderResourceState::ActionNeeded,
+                ..
+            }
+        ));
+        assert_eq!(provisioner.calls().len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_failed_revalidation_does_not_claim_the_selection() {
+        let state = ready_state(Arc::new(ScriptedProvisioner::workspace())).await;
+        let bridge = paired_bridge(&state).await;
+        let mut broken = ScriptedProvisioner::workspace();
+        broken.account = Ok(DriveAccount {
+            email: "someone-else@example.com".into(),
+            can_create_drives: true,
+        });
+        let mut drifted = state.clone();
+        drifted.drive_storage_provisioner = Arc::new(broken);
+        assert!(matches!(
+            validated_event_store_folder(
+                &drifted,
+                &bridge,
+                &create_command_with_key(Some("ledger-folder-1"), "create-1")
+            )
+            .await,
+            EventStoreFolderValidation::Refused { .. }
+        ));
+        // The unclaimed selection is still usable once the drift is fixed.
+        assert_validated(
+            validated_event_store_folder(
+                &state,
+                &bridge,
+                &create_command_with_key(Some("ledger-folder-1"), "create-2"),
+            )
+            .await,
+            "ledger-folder-1",
+        );
     }
 
     #[tokio::test]

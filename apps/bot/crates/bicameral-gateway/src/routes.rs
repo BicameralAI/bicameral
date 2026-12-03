@@ -7692,7 +7692,7 @@ async fn hosted_bridge_command(
                 "bridge_origin".into(),
                 serde_json::Value::String(session.origin.clone()),
             );
-            if let Some(folder_id) = validated_event_store_folder {
+            if let Some(validated) = validated_event_store_folder {
                 m.insert(
                     bicameral_api::product_registration::DESCRIPTOR_VALIDATION_METADATA_KEY.into(),
                     serde_json::Value::String(
@@ -7704,7 +7704,19 @@ async fn hosted_bridge_command(
                 m.insert(
                     bicameral_api::product_registration::VALIDATED_EVENT_STORE_FOLDER_ID_METADATA_KEY
                         .into(),
-                    serde_json::Value::String(folder_id),
+                    serde_json::Value::String(validated.folder_id),
+                );
+                // The runtime binds the create's provider writes to the
+                // identity and drive revalidated here (fail closed if absent).
+                m.insert(
+                    bicameral_api::product_registration::VALIDATED_EVENT_STORE_OWNER_GOOGLE_ACCOUNT_METADATA_KEY
+                        .into(),
+                    serde_json::Value::String(validated.owner_google_account),
+                );
+                m.insert(
+                    bicameral_api::product_registration::VALIDATED_EVENT_STORE_DRIVE_ID_METADATA_KEY
+                        .into(),
+                    serde_json::Value::String(validated.drive_id),
                 );
             }
             m
