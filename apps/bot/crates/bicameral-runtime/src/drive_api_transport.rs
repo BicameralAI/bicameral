@@ -118,19 +118,12 @@ impl KeyringGoogleAccessTokenProvider {
         self
     }
 
-    fn read_stored_token(&self) -> Option<StoredOAuthToken> {
-        let read = |source_id: &str| {
-            self.secrets_store
-                .read_secret(
-                    source_id,
-                    bicameral_config::connections::connection_keys::OAUTH_TOKEN_KEY,
-                )
-                .and_then(|value| bicameral_config::parse_stored_oauth_token(&value))
-                .filter(|token| token.is_usable())
-        };
-        read(bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID).or_else(|| {
-            read(bicameral_config::connections::legacy_aliases::GOOGLE_DRIVE_SOURCE_AUTH)
-        })
+    /// The usable stored credential. An unreadable store is an error, never
+    /// "absent", and never falls back to the legacy alias.
+    fn read_stored_token(&self) -> Result<Option<StoredOAuthToken>, DriveTransportError> {
+        bicameral_config::read_usable_google_oauth_token(self.secrets_store.as_ref()).map_err(
+            |_| auth_error("The Google credential store could not be read. Unlock it and retry."),
+        )
     }
 
     /// Perform a `refresh_token` grant and persist the rotated envelope.
@@ -266,7 +259,7 @@ impl KeyringGoogleAccessTokenProvider {
 
 impl DriveAccessTokenProvider for KeyringGoogleAccessTokenProvider {
     fn access_token(&self) -> Result<String, DriveTransportError> {
-        let Some(stored) = self.read_stored_token() else {
+        let Some(stored) = self.read_stored_token()? else {
             return Err(auth_error(
                 "No usable Google credential is stored. Connect Google first.",
             ));
@@ -291,7 +284,7 @@ impl DriveAccessTokenProvider for KeyringGoogleAccessTokenProvider {
                     .refresh_lock
                     .lock()
                     .map_err(|_| auth_error("Google credential refresh state is poisoned."))?;
-                if let Some(StoredOAuthToken::Envelope(current)) = self.read_stored_token() {
+                if let Some(StoredOAuthToken::Envelope(current)) = self.read_stored_token()? {
                     if !Self::needs_refresh(&current) {
                         return Ok(current.access_token.clone());
                     }
@@ -336,7 +329,15 @@ pub struct HttpDriveApiTransport {
     /// a credential replaced after the check cannot redirect the write. If
     /// it expires mid-operation the provider rejects it and the write fails
     /// closed; it is never silently swapped for a fresh credential.
-    bound_token: std::sync::Mutex<Option<String>>,
+    bound: std::sync::Mutex<Option<BoundWrite>>,
+}
+
+/// The verified token and the scope it was verified for.
+#[derive(Clone)]
+struct BoundWrite {
+    token: String,
+    folder_id: String,
+    binding: crate::drive_api_event_store::DriveWriteBinding,
 }
 
 impl HttpDriveApiTransport {
@@ -345,21 +346,111 @@ impl HttpDriveApiTransport {
             token_provider,
             api_base: DEFAULT_API_BASE.to_string(),
             client: OnceLock::new(),
-            bound_token: std::sync::Mutex::new(None),
+            bound: std::sync::Mutex::new(None),
         }
     }
 
     /// The token for the next request: the bound one when a write binding
     /// is in force, otherwise the provider's current credential.
     fn access_token(&self) -> Result<String, DriveTransportError> {
-        let bound = self
-            .bound_token
-            .lock()
-            .map_err(|_| auth_error("Google Drive write binding state is poisoned."))?;
-        match bound.as_ref() {
-            Some(token) => Ok(token.clone()),
+        match self.bound_write()? {
+            Some(bound) => Ok(bound.token),
             None => self.token_provider.access_token(),
         }
+    }
+
+    fn bound_write(&self) -> Result<Option<BoundWrite>, DriveTransportError> {
+        Ok(self
+            .bound
+            .lock()
+            .map_err(|_| auth_error("Google Drive write binding state is poisoned."))?
+            .clone())
+    }
+
+    /// Full scope audit with `access_token`: folder identity, drive and
+    /// limited access; folder direct permissions; the bound Shared Drive's
+    /// privileged permissions; then the folder flags again.
+    fn audit_bound_scope(
+        &self,
+        access_token: &str,
+        folder_id: &str,
+        binding: &crate::drive_api_event_store::DriveWriteBinding,
+    ) -> Result<(), DriveTransportError> {
+        let owner = binding.owner_google_account.trim();
+        self.confirm_bound_folder(access_token, folder_id, &binding.drive_id)?;
+        self.confirm_bound_folder_permissions(access_token, folder_id, owner)?;
+        self.confirm_bound_drive_organizers(access_token, &binding.drive_id, owner)?;
+        // Limited access looks the same to the enumeration whether or not it
+        // was just re-enabled; confirm the flag again after it.
+        self.confirm_bound_folder(access_token, folder_id, &binding.drive_id)
+    }
+
+    /// Every privileged permission on the bound Shared Drive (`owner`,
+    /// `organizer`, `fileOrganizer`) must be the owner's own user entry, the
+    /// owner must be an organizer, and every other entry must carry a known
+    /// non-privileged role. Organizers bypass limited access, so this is the
+    /// only way a foreign organizer added after the gateway check is caught.
+    fn confirm_bound_drive_organizers(
+        &self,
+        access_token: &str,
+        drive_id: &str,
+        owner: &str,
+    ) -> Result<(), DriveTransportError> {
+        const PRIVILEGED: [&str; 3] = ["owner", "organizer", "fileOrganizer"];
+        const NON_PRIVILEGED: [&str; 3] = ["writer", "commenter", "reader"];
+        let mut page_token: Option<String> = None;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut owner_is_organizer = false;
+        for _ in 0..PERMISSION_PAGE_BUDGET {
+            let mut url = format!(
+                "{}/drive/v3/files/{}/permissions?supportsAllDrives=true&pageSize=100\
+                 &fields=nextPageToken,permissions(type,role,emailAddress)",
+                self.api_base,
+                urlencode(drive_id)
+            );
+            if let Some(token) = &page_token {
+                url.push_str(&format!("&pageToken={}", urlencode(token)));
+            }
+            let page = self.get_json(url, access_token.to_string())?;
+            let permissions = page["permissions"].as_array().ok_or_else(|| {
+                invalid("Google Drive did not enumerate Shared Drive organizers.")
+            })?;
+            for permission in permissions {
+                let role = permission["role"].as_str().unwrap_or_default();
+                if PRIVILEGED.contains(&role) {
+                    let is_owner = permission["type"].as_str() == Some("user")
+                        && permission["emailAddress"]
+                            .as_str()
+                            .is_some_and(|email| email.trim().eq_ignore_ascii_case(owner));
+                    if !is_owner {
+                        return Err(DriveTransportError::new(
+                            DriveTransportErrorKind::Conflict,
+                            "The Shared Drive has an organizer outside the validated owner.",
+                        ));
+                    }
+                    owner_is_organizer |= role == "organizer";
+                } else if !NON_PRIVILEGED.contains(&role) {
+                    return Err(invalid(
+                        "Google Drive returned a Shared Drive permission that could not be \
+                         classified.",
+                    ));
+                }
+            }
+            match Self::next_page_token(&page, &mut seen)? {
+                Some(token) => page_token = Some(token),
+                None if owner_is_organizer => return Ok(()),
+                None => {
+                    return Err(DriveTransportError::new(
+                        DriveTransportErrorKind::Conflict,
+                        "Google Drive did not confirm the validated owner as Shared Drive \
+                         organizer.",
+                    ))
+                }
+            }
+        }
+        Err(invalid(
+            "Google Drive Shared Drive permission enumeration exceeded the safety limit.",
+        ))
     }
 
     /// Exact folder identity and scope for a bound write.
@@ -746,6 +837,20 @@ impl DriveApiTransport for HttpDriveApiTransport {
     }
 
     fn probe_folder(&self, folder_id: &str) -> Result<(), DriveTransportError> {
+        // The adapter probes before every append. Under a write binding the
+        // whole scope (folder, folder ACL, Shared Drive organizers) is
+        // audited again here with the same pinned token, immediately before
+        // the write. This narrows, but cannot close, the window for an
+        // external ACL change: Drive offers no conditional write on ACL state.
+        if let Some(bound) = self.bound_write()? {
+            if bound.folder_id != folder_id {
+                return Err(DriveTransportError::new(
+                    DriveTransportErrorKind::Conflict,
+                    "The write is bound to a different event-store folder.",
+                ));
+            }
+            self.audit_bound_scope(&bound.token, folder_id, &bound.binding)?;
+        }
         let access_token = self.access_token()?;
         let url = format!(
             "{}/drive/v3/files/{}?supportsAllDrives=true\
@@ -812,7 +917,7 @@ impl DriveApiTransport for HttpDriveApiTransport {
             ));
         }
         let mut bound = self
-            .bound_token
+            .bound
             .lock()
             .map_err(|_| auth_error("Google Drive write binding state is poisoned."))?;
         if bound.is_some() {
@@ -834,12 +939,12 @@ impl DriveApiTransport for HttpDriveApiTransport {
                  for. Set up storage again.",
             ));
         }
-        self.confirm_bound_folder(&access_token, folder_id, &binding.drive_id)?;
-        self.confirm_bound_folder_permissions(&access_token, folder_id, expected)?;
-        // Limited access looks the same to the enumeration whether or not it
-        // was just re-enabled; confirm the flag again after it.
-        self.confirm_bound_folder(&access_token, folder_id, &binding.drive_id)?;
-        *bound = Some(access_token);
+        self.audit_bound_scope(&access_token, folder_id, binding)?;
+        *bound = Some(BoundWrite {
+            token: access_token,
+            folder_id: folder_id.to_string(),
+            binding: binding.clone(),
+        });
         Ok(())
     }
 }

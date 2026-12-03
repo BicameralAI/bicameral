@@ -1073,6 +1073,7 @@ const BOUND_FOLDER: &str = "folder-1";
 struct BindingWorld {
     folder: serde_json::Value,
     permissions: serde_json::Value,
+    drive_permissions: serde_json::Value,
 }
 
 impl BindingWorld {
@@ -1092,12 +1093,22 @@ impl BindingWorld {
                 {"type": "user", "role": "writer", "emailAddress": "Owner@Example.com",
                  "permissionDetails": [{"inherited": false}]}
             ]}),
+            drive_permissions: serde_json::json!({"permissions": [
+                {"type": "user", "role": "organizer", "emailAddress": "Owner@Example.com"},
+                {"type": "user", "role": "reader", "emailAddress": "member@example.com"}
+            ]}),
         }
     }
 }
 
 fn binding_server(world: BindingWorld) -> StubServer {
+    binding_server_shared(Arc::new(Mutex::new(world)))
+}
+
+/// A stub whose world the test can change between requests.
+fn binding_server_shared(world: Arc<Mutex<BindingWorld>>) -> StubServer {
     StubServer::start(Box::new(move |request: &RecordedRequest| {
+        let world = world.lock().unwrap().clone();
         let path = request.path_and_query.as_str();
         let body = if path.starts_with("/drive/v3/about") {
             let email = if request.authorization.as_deref() == Some("Bearer tok-owner") {
@@ -1106,6 +1117,8 @@ fn binding_server(world: BindingWorld) -> StubServer {
                 "attacker@example.com"
             };
             serde_json::json!({"user": {"emailAddress": email}})
+        } else if path.starts_with("/drive/v3/files/drive-1/permissions") {
+            world.drive_permissions.clone()
         } else if path.starts_with(&format!("/drive/v3/files/{BOUND_FOLDER}/permissions")) {
             world.permissions.clone()
         } else if path.starts_with(&format!("/drive/v3/files/{BOUND_FOLDER}")) {
@@ -1192,6 +1205,10 @@ fn write_binding_refuses_scope_or_acl_drift() {
         permissions: serde_json::json!({"permissions": permissions}),
         ..healthy.clone()
     };
+    let with_drive_permissions = |permissions: serde_json::Value| BindingWorld {
+        drive_permissions: serde_json::json!({"permissions": permissions}),
+        ..healthy.clone()
+    };
     let cases = vec![
         (
             "moved to another drive",
@@ -1243,6 +1260,33 @@ fn write_binding_refuses_scope_or_acl_drift() {
             ])),
         ),
         (
+            "foreign organizer on the drive",
+            with_drive_permissions(serde_json::json!([
+                {"type": "user", "role": "organizer", "emailAddress": "owner@example.com"},
+                {"type": "user", "role": "organizer", "emailAddress": "outsider@example.com"}
+            ])),
+        ),
+        (
+            "foreign file organizer on the drive",
+            with_drive_permissions(serde_json::json!([
+                {"type": "user", "role": "organizer", "emailAddress": "owner@example.com"},
+                {"type": "group", "role": "fileOrganizer", "emailAddress": "team@example.com"}
+            ])),
+        ),
+        (
+            "unclassifiable drive role",
+            with_drive_permissions(serde_json::json!([
+                {"type": "user", "role": "organizer", "emailAddress": "owner@example.com"},
+                {"type": "user", "emailAddress": "someone@example.com"}
+            ])),
+        ),
+        (
+            "owner not an organizer",
+            with_drive_permissions(serde_json::json!([
+                {"type": "user", "role": "writer", "emailAddress": "owner@example.com"}
+            ])),
+        ),
+        (
             "listing unreadable",
             BindingWorld {
                 permissions: serde_json::json!({}),
@@ -1269,4 +1313,39 @@ fn write_binding_refuses_scope_or_acl_drift() {
             "{name}: still refused on retry"
         );
     }
+}
+
+#[test]
+fn organizer_added_after_binding_refuses_the_next_append_probe() {
+    let world = Arc::new(Mutex::new(BindingWorld::healthy()));
+    let server = binding_server_shared(world.clone());
+    let transport = HttpDriveApiTransport::new(SwappingTokens::new(&["tok-owner"]))
+        .with_api_base(&server.base_url);
+    transport
+        .bind_write_identity(BOUND_FOLDER, &owner_binding())
+        .unwrap();
+    transport.probe_folder(BOUND_FOLDER).unwrap();
+
+    // An organizer of the drive adds a foreign organizer after the binding
+    // check: the probe that precedes every append audits the drive again
+    // with the pinned token and refuses.
+    world.lock().unwrap().drive_permissions = serde_json::json!({"permissions": [
+        {"type": "user", "role": "organizer", "emailAddress": "owner@example.com"},
+        {"type": "user", "role": "organizer", "emailAddress": "outsider@example.com"}
+    ]});
+    let error = transport.probe_folder(BOUND_FOLDER).unwrap_err();
+    assert_eq!(error.kind, DriveTransportErrorKind::Conflict);
+    // Likewise for limited access lifted after the binding.
+    *world.lock().unwrap() = BindingWorld::healthy();
+    transport.probe_folder(BOUND_FOLDER).unwrap();
+    world.lock().unwrap().folder["inheritedPermissionsDisabled"] = serde_json::json!(false);
+    assert!(transport.probe_folder(BOUND_FOLDER).is_err());
+    assert!(
+        transport.probe_folder("another-folder").is_err(),
+        "a bound transport refuses any other folder"
+    );
+    assert!(server
+        .recorded()
+        .iter()
+        .all(|r| r.authorization.as_deref() == Some("Bearer tok-owner")));
 }

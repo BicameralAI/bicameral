@@ -584,9 +584,14 @@ impl DaemonDispatch {
                         };
                         // Bind the provider writes of this create to the
                         // identity and drive the gateway revalidated, before
-                        // any read or write: a credential replaced, a folder
-                        // moved, limited access lifted or a direct grant
-                        // added since that revalidation refuses the create.
+                        // any read or write. The bind audits, with the token
+                        // it then pins, the credential's account, the folder
+                        // (exact id, drive, not trashed, limited access), its
+                        // direct permissions and the drive's organizers; the
+                        // transport repeats the scope audit before every
+                        // append. A change after the last audit and before
+                        // the provider write lands is not detectable: Drive
+                        // has no conditional write on ACL state.
                         if let Err(error) = confirmed_append.bind_write_identity(write_binding) {
                             return ToolResponse::rejected(
                                 request.request_id,
