@@ -972,7 +972,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn start_provisions_shares_validates_and_projects_ready() {
+    async fn start_provisions_limits_validates_and_projects_ready() {
         let provisioner = Arc::new(ScriptedProvisioner::workspace());
         let probe = CountingProbe::in_drive("created-drive-1");
         let (app, state) = setup_app(provisioner.clone(), probe.clone());
@@ -995,19 +995,35 @@ mod tests {
         assert!(!wire.contains("stored-access-token"));
         assert!(!wire.contains("stored-refresh-token"));
 
-        // The one permission change: the owner's domain, on the folder.
-        let shares: Vec<Call> = provisioner
+        // Provisioning restricts folder inheritance and verifies the effective
+        // ACL. It must never issue a domain or user writer grant at setup.
+        let permission_calls: Vec<Call> = provisioner
             .calls()
             .into_iter()
-            .filter(|call| matches!(call, Call::ShareDomain { .. }))
+            .filter(|call| {
+                matches!(
+                    call,
+                    Call::LimitFolder(_)
+                        | Call::VerifyFolder { .. }
+                        | Call::GrantUser { .. }
+                        | Call::RevokeUser { .. }
+                )
+            })
             .collect();
         assert_eq!(
-            shares,
-            vec![Call::ShareDomain {
-                folder_id: "ledger-folder-1".into(),
-                domain: "example.com".into(),
-            }]
+            permission_calls,
+            vec![
+                Call::LimitFolder("ledger-folder-1".into()),
+                Call::VerifyFolder {
+                    folder_id: "ledger-folder-1".into(),
+                    owner_email: "owner@example.com".into(),
+                },
+            ]
         );
+        assert!(provisioner.calls().contains(&Call::VerifyDrive {
+            drive_id: "created-drive-1".into(),
+            owner_email: "owner@example.com".into(),
+        }));
         assert_eq!(probe.calls.load(Ordering::SeqCst), 1);
 
         // Downstream contract is unchanged: product.create is stamped for
