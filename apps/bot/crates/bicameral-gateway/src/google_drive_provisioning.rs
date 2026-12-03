@@ -976,6 +976,12 @@ pub struct DriveStorageHint {
     /// the lost request created.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner_selected_at: Option<DateTime<Utc>>,
+    /// When a retry of the pending request returned 409 (the request id was
+    /// already used, so a drive was probably created). Owner selection is
+    /// offered only after this lost-create outcome has been observed, never
+    /// for a request that may simply have failed before reaching Google.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub create_conflict_observed_at: Option<DateTime<Utc>>,
 }
 
 impl DriveStorageHint {
@@ -988,6 +994,7 @@ impl DriveStorageHint {
             && !(self.shared_drive_id.is_some() && self.create_request_id.is_some())
             && (self.create_request_id.is_some() || self.create_requested_at.is_none())
             && (self.shared_drive_id.is_some() || self.owner_selected_at.is_none())
+            && (self.create_request_id.is_some() || self.create_conflict_observed_at.is_none())
     }
 }
 
@@ -1197,6 +1204,7 @@ async fn resolve_shared_drive(
                 create_request_id: Some(request_id.clone()),
                 create_requested_at: Some(now),
                 owner_selected_at: None,
+                create_conflict_observed_at: None,
             };
             store_hint(secrets, account_email, &hint).map_err(hint_refusal)?;
             request_id
@@ -1213,6 +1221,7 @@ async fn resolve_shared_drive(
                 create_request_id: None,
                 create_requested_at: None,
                 owner_selected_at: None,
+                create_conflict_observed_at: None,
             };
             // The drive exists, but setup must not proceed on an identity that
             // is not durably recorded: a later retry could not find it again.
@@ -1232,10 +1241,27 @@ async fn resolve_shared_drive(
         // An earlier attempt with this request id already created the drive
         // but its id was never recorded. Keep the request id and fail closed
         // for explicit owner selection; never adopt a name match.
-        Err(DriveProvisionError::AlreadyExists) if reused_request => Err(refusal(
-            ProviderResourceState::ActionNeeded,
-            LOST_CREATE_MESSAGE,
-        )),
+        Err(DriveProvisionError::AlreadyExists) if reused_request => {
+            // Record the lost-create outcome; it is what makes explicit owner
+            // selection available. If it cannot be recorded, selection stays
+            // unavailable (fail closed) and the next retry records it.
+            if hint.create_conflict_observed_at.is_none() {
+                let observed = DriveStorageHint {
+                    create_conflict_observed_at: Some(now),
+                    ..hint.clone()
+                };
+                if store_hint(secrets, account_email, &observed).is_err() {
+                    return Err(refusal(
+                        ProviderResourceState::NotReady,
+                        HINT_WRITE_FAILED_MESSAGE,
+                    ));
+                }
+            }
+            Err(refusal(
+                ProviderResourceState::ActionNeeded,
+                LOST_CREATE_MESSAGE,
+            ))
+        }
         Err(DriveProvisionError::Refused) => Err(refusal(
             ProviderResourceState::ActionNeeded,
             CANNOT_CREATE_DRIVES_MESSAGE,
@@ -1308,6 +1334,17 @@ pub async fn bind_owner_selected_shared_drive(
             "No pending Bicameral shared drive request is recorded for the connected account.",
         ));
     };
+    if hint.create_conflict_observed_at.is_none() {
+        return Err(refusal(
+            ProviderResourceState::NotReady,
+            "Google has not reported that the pending shared drive request was already used. \
+             Retry storage setup first; choose a drive only if Bicameral then asks you to.",
+        ));
+    }
+    // Candidates are counted from earlier than the request instant, so a
+    // daemon clock running ahead of Google's cannot hide the real drive and
+    // make a later one look unique.
+    let candidates_since = requested_at - chrono::Duration::minutes(SELECTION_CLOCK_SKEW_MINUTES);
     let drive = match provisioner.get_shared_drive(access_token, drive_id).await {
         Ok(Some(drive)) => drive,
         Ok(None) => return Err(refusal(ProviderResourceState::NotReady, NOT_BINDABLE)),
@@ -1317,7 +1354,7 @@ pub async fn bind_owner_selected_shared_drive(
         facts.name == BICAMERAL_SHARED_DRIVE_NAME
             && facts
                 .created_time
-                .map_or(true, |created| created >= requested_at)
+                .map_or(true, |created| created >= candidates_since)
     };
     if drive.id != drive_id
         || !drive.usable()
@@ -1363,10 +1400,15 @@ pub async fn bind_owner_selected_shared_drive(
         create_request_id: None,
         create_requested_at: None,
         owner_selected_at: Some(now),
+        create_conflict_observed_at: None,
     };
     store_hint(secrets, &owner_email, &bound).map_err(hint_refusal)?;
     Ok(drive)
 }
+
+/// Allowance for daemon/Google clock difference when counting candidate
+/// drives for owner selection.
+const SELECTION_CLOCK_SKEW_MINUTES: i64 = 10;
 
 /// The owner's explicit choice of Shared Drive, as supplied through a paired
 /// session. `owner_confirmed` must be true: the owner acknowledges that the
@@ -2039,6 +2081,7 @@ mod tests {
                 create_request_id: None,
                 create_requested_at: None,
                 owner_selected_at: None,
+                create_conflict_observed_at: None,
             },
         )
         .unwrap();
@@ -2068,6 +2111,7 @@ mod tests {
                 create_request_id: None,
                 create_requested_at: None,
                 owner_selected_at: None,
+                create_conflict_observed_at: None,
             },
         )
         .unwrap();
@@ -2151,6 +2195,7 @@ mod tests {
                 create_request_id: Some("req-earlier".into()),
                 create_requested_at: Some(chrono::Utc::now()),
                 owner_selected_at: None,
+                create_conflict_observed_at: None,
             },
         )
         .unwrap();
@@ -2171,6 +2216,13 @@ mod tests {
                 .create_request_id
                 .as_deref(),
             Some("req-earlier")
+        );
+        assert!(
+            load_hint(&secrets, ACCOUNT)
+                .unwrap()
+                .create_conflict_observed_at
+                .is_some(),
+            "the lost-create outcome is recorded; it enables owner selection"
         );
         assert!(limit_calls(&provisioner).is_empty());
     }
@@ -2340,6 +2392,7 @@ mod tests {
                 create_request_id: None,
                 create_requested_at: None,
                 owner_selected_at: None,
+                create_conflict_observed_at: None,
             },
         )
         .unwrap();
@@ -2997,6 +3050,7 @@ mod tests {
                 create_request_id: Some("req-lost".into()),
                 create_requested_at: Some(requested_at),
                 owner_selected_at: None,
+                create_conflict_observed_at: Some(requested_at + chrono::Duration::minutes(1)),
             },
         )
         .unwrap();
@@ -3054,6 +3108,7 @@ mod tests {
                 create_request_id: None,
                 create_requested_at: None,
                 owner_selected_at: load_hint(&secrets, ACCOUNT).unwrap().owner_selected_at,
+                create_conflict_observed_at: None,
             }
         );
         assert!(
@@ -3218,6 +3273,53 @@ mod tests {
             .iter()
             .any(|call| matches!(call, Call::CreateDrive { .. } | Call::CreateFolder { .. })));
         refused
+    }
+
+    #[tokio::test]
+    async fn selection_requires_an_observed_lost_create() {
+        // The pending create may have failed before reaching Google; until a
+        // retry reports the request id as used, no drive may be selected.
+        let requested_at = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let secrets = InMemorySecretsStore::new();
+        store_hint(
+            &secrets,
+            ACCOUNT,
+            &DriveStorageHint {
+                shared_drive_id: None,
+                create_request_id: Some("req-lost".into()),
+                create_requested_at: Some(requested_at),
+                owner_selected_at: None,
+                create_conflict_observed_at: None,
+            },
+        )
+        .unwrap();
+        let provisioner = ScriptedProvisioner::workspace();
+        visible(&provisioner, recovered_drive("other-drive", requested_at));
+        assert_selection_refused(&provisioner, &secrets, select("other-drive")).await;
+        assert!(!provisioner
+            .calls()
+            .iter()
+            .any(|call| matches!(call, Call::FindDrives(_) | Call::VerifyDrive { .. })));
+    }
+
+    #[tokio::test]
+    async fn selection_counts_candidates_within_clock_skew_of_the_request() {
+        // The daemon clock ran ahead: the real drive's Google createdTime is
+        // a few minutes before the recorded request instant. It still counts
+        // as a candidate, so a later drive is not mistaken for the only one.
+        let requested_at = chrono::Utc::now() - chrono::Duration::minutes(30);
+        let secrets = InMemorySecretsStore::new();
+        pending_hint(&secrets, requested_at);
+        let provisioner = ScriptedProvisioner::workspace();
+        provisioner.listed.lock().unwrap().push(recovered_drive(
+            "real-but-skewed",
+            requested_at - chrono::Duration::minutes(4),
+        ));
+        visible(
+            &provisioner,
+            recovered_drive("later-drive", requested_at + chrono::Duration::minutes(2)),
+        );
+        assert_selection_refused(&provisioner, &secrets, select("later-drive")).await;
     }
 
     #[tokio::test]

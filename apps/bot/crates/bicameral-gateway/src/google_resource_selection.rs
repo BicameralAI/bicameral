@@ -2144,6 +2144,7 @@ mod tests {
                 create_request_id: Some("req-lost".into()),
                 create_requested_at: Some(requested_at),
                 owner_selected_at: None,
+                create_conflict_observed_at: Some(requested_at),
             },
         )
         .unwrap();
