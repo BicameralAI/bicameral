@@ -7,8 +7,12 @@ provides the same interface for tests and local development.
 
 from __future__ import annotations
 
+import asyncio
+import weakref
 from typing import Any
 
+import anyio.to_thread
+from anyio import CapacityLimiter
 from fastapi import Depends, Header, HTTPException
 from jwt.exceptions import InvalidTokenError
 
@@ -40,7 +44,18 @@ async def get_current_user(
 
     token = authorization.removeprefix('Bearer ')
     if settings.supabase_auth_enabled:
-        return _resolve_from_supabase(token, settings, store)
+        # Token validation, the Supabase Auth user lookup and the design
+        # partner allowlist are blocking network calls: run them in a worker
+        # thread under a bounded limiter so the event loop stays responsive.
+        # The store write stays on the loop.
+        user = await anyio.to_thread.run_sync(
+            _resolve_supabase_identity,
+            token,
+            settings,
+            limiter=_supabase_auth_limiter(),
+        )
+        store.upsert_user(user)
+        return user
 
     user = store.get_user_by_token(token)
     if user is None:
@@ -50,12 +65,50 @@ async def get_current_user(
     return user
 
 
+SUPABASE_AUTH_MAX_CONCURRENT_RESOLUTIONS = 8
+"""Upper bound on concurrent blocking Supabase identity resolutions per event
+loop. Excess requests wait for a slot; nothing is cached, so every request is
+still resolved (and fails closed) on its own."""
+
+_supabase_auth_limiters: weakref.WeakKeyDictionary[
+    asyncio.AbstractEventLoop, CapacityLimiter
+] = weakref.WeakKeyDictionary()
+
+
+def _supabase_auth_limiter() -> CapacityLimiter:
+    """The bounded limiter for the running event loop (created on first use)."""
+
+    loop = asyncio.get_running_loop()
+    limiter = _supabase_auth_limiters.get(loop)
+    if limiter is None:
+        limiter = CapacityLimiter(SUPABASE_AUTH_MAX_CONCURRENT_RESOLUTIONS)
+        _supabase_auth_limiters[loop] = limiter
+    return limiter
+
+
 def _resolve_from_supabase(
     token: str,
     settings: CloudSettings,
     store: Store,
 ) -> AuthenticatedUser:
     """Validate Supabase JWT and upsert the user into the local store."""
+
+    user = _resolve_supabase_identity(token, settings)
+    store.upsert_user(user)
+    return user
+
+
+def _resolve_supabase_identity(
+    token: str,
+    settings: CloudSettings,
+) -> AuthenticatedUser:
+    """Blocking: validate the token and resolve the user, fail-closed.
+
+    Performs network I/O (token validation without a JWT secret, the Supabase
+    Auth user lookup, the design partner allowlist). Never call it on the
+    event loop; ``get_current_user`` runs it in a bounded worker thread. No
+    result is cached.
+    """
 
     try:
         payload = decode_supabase_jwt(token, settings)
@@ -74,7 +127,6 @@ def _resolve_from_supabase(
         email_verified=email_verified,
     )
     _require_design_partner_access(user, settings)
-    store.upsert_user(user)
     return user
 
 
