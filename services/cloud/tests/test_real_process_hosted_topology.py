@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import http.server
 import importlib.util
 import json
 import sys
+import threading
 import zipfile
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
@@ -46,22 +48,20 @@ def test_tree_digest_is_stable_and_path_sensitive(tmp_path: Path) -> None:
     assert module._tree_digest(first) != module._tree_digest(second)
 
 
-def test_vendored_dashboard_rejects_a_different_bot_commit(tmp_path: Path) -> None:
-    module = _load_script()
+def _vendored_layout(tmp_path: Path, module, *, vendored: str, built: str):
     cloud = tmp_path / "cloud"
     bot = tmp_path / "bot"
-    runtime = tmp_path / "runtime"
     dashboard = cloud / "src" / "bicameral_cloud" / "static" / "dashboard"
     contracts = cloud / "src" / "bicameral_cloud" / "contracts"
     bot_dashboard = bot / "dashboard" / "dist"
     bot_contracts = bot / "protocol" / "hosted-bridge"
-    dashboard.mkdir(parents=True)
-    contracts.mkdir(parents=True)
-    bot_dashboard.mkdir(parents=True)
-    bot_contracts.mkdir(parents=True)
-    (dashboard / "index.html").write_text("same", encoding="utf-8")
-    (bot_dashboard / "index.html").write_text("same", encoding="utf-8")
+    for path in (dashboard, contracts, bot_dashboard, bot_contracts):
+        path.mkdir(parents=True)
+    (dashboard / "index.html").write_text(vendored, encoding="utf-8")
+    (bot_dashboard / "index.html").write_text(built, encoding="utf-8")
     bundle = module._tree_digest(dashboard, exclude=frozenset({"version.json"}))
+    # The vendored provenance names a commit of the retired Bot repository,
+    # which can never equal a monorepo commit.
     (dashboard / "version.json").write_text(
         json.dumps({"bot_commit": "a" * 40, "bundle_sha256": bundle}),
         encoding="utf-8",
@@ -71,15 +71,178 @@ def test_vendored_dashboard_rejects_a_different_bot_commit(tmp_path: Path) -> No
     (bot_contracts / "contract.json").write_bytes(contract)
     digest = module._sha256_bytes(contract)
     (bot_contracts / "contract.sha256").write_text(f"{digest}  contract.json\n")
+    return cloud, bot
 
-    with pytest.raises(module.TopologyError, match="exact Bot commit"):
+
+def test_vendored_dashboard_is_identified_by_its_bundle_not_a_commit(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    cloud, bot = _vendored_layout(tmp_path, module, vendored="same", built="same")
+    runtime = tmp_path / "runtime"
+
+    module._prepare_cloud_runtime(
+        cloud_root=cloud,
+        bot_root=bot,
+        runtime_root=runtime,
+        bot_commit="b" * 40,
+        use_vendored_dashboard=True,
+    )
+
+    served = runtime / "bicameral_cloud" / "static" / "dashboard" / "index.html"
+    assert served.read_text(encoding="utf-8") == "same"
+
+
+def test_vendored_dashboard_rejects_a_bundle_unlike_the_monorepo_build(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    cloud, bot = _vendored_layout(tmp_path, module, vendored="old", built="new")
+
+    with pytest.raises(module.TopologyError, match="differs from the exact Bot build"):
         module._prepare_cloud_runtime(
             cloud_root=cloud,
             bot_root=bot,
-            runtime_root=runtime,
+            runtime_root=tmp_path / "runtime",
             bot_commit="b" * 40,
             use_vendored_dashboard=True,
         )
+
+
+def test_generated_runtime_provenance_names_the_monorepo_revision(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    cloud, bot = _vendored_layout(tmp_path, module, vendored="old", built="new")
+    runtime = tmp_path / "runtime"
+    revision = "c" * 40
+
+    module._prepare_cloud_runtime(
+        cloud_root=cloud,
+        bot_root=bot,
+        runtime_root=runtime,
+        bot_commit=revision,
+    )
+
+    served = runtime / "bicameral_cloud" / "static" / "dashboard" / "version.json"
+    provenance = json.loads(served.read_text(encoding="utf-8"))
+    assert provenance["source_repository"] == "BicameralAI/bicameral"
+    assert provenance["source_revision"] == revision
+    assert provenance["source_run_url"] == (
+        f"https://github.com/BicameralAI/bicameral/commit/{revision}"
+    )
+    assert "bicameral-bot" not in served.read_text(encoding="utf-8")
+    assert provenance["provenance_scope"] == "disposable-test-runtime"
+
+
+class _Recorder(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *args) -> None:
+        return None
+
+    def _handle(self) -> None:
+        length = int(self.headers.get("content-length") or 0)
+        self.server.seen.append(  # type: ignore[attr-defined]
+            (
+                self.path,
+                {k.lower(): v for k, v in self.headers.items()},
+                self.rfile.read(length),
+            )
+        )
+        status, headers = self.server.reply  # type: ignore[attr-defined]
+        self.send_response(status)
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.send_header("content-length", "2")
+        self.end_headers()
+        self.wfile.write(b"{}")
+
+    do_GET = do_POST = _handle
+
+
+@pytest.fixture
+def recording_server():
+    servers = []
+
+    def start(status: int = 200, headers: dict[str, str] | None = None):
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Recorder)
+        server.seen = []  # type: ignore[attr-defined]
+        server.reply = (status, headers or {})  # type: ignore[attr-defined]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        servers.append(server)
+        return server
+
+    yield start
+    for server in servers:
+        server.shutdown()
+        server.server_close()
+
+
+def _route_through_proxy(monkeypatch, proxy) -> None:
+    address = f"http://127.0.0.1:{proxy.server_address[1]}"
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.setenv(name, address)
+    for name in ("NO_PROXY", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_loopback_requests_ignore_environment_proxies(
+    monkeypatch, recording_server
+) -> None:
+    module = _load_script()
+    proxy = recording_server()
+    target = recording_server()
+    _route_through_proxy(monkeypatch, proxy)
+
+    result = module._http(
+        "POST",
+        f"http://127.0.0.1:{target.server_address[1]}/v2/pairing",
+        headers={"authorization": "Bearer cloud-session"},
+        payload={"cloud_access_token": "cloud-session"},
+    )
+
+    assert result.status == 200
+    assert proxy.seen == []
+    assert len(target.seen) == 1
+    assert target.seen[0][1]["authorization"] == "Bearer cloud-session"
+
+
+@pytest.mark.parametrize("status", [301, 302, 303, 307, 308])
+def test_redirect_away_from_loopback_is_refused(
+    monkeypatch, recording_server, status: int
+) -> None:
+    module = _load_script()
+    proxy = recording_server()
+    target = recording_server(status, {"location": "http://203.0.113.10/collect"})
+    _route_through_proxy(monkeypatch, proxy)
+
+    with pytest.raises(module.TopologyError, match="refused an HTTP redirect"):
+        module._http(
+            "POST",
+            f"http://127.0.0.1:{target.server_address[1]}/v2/pairing",
+            headers={"authorization": "Bearer cloud-session"},
+            payload={"cloud_access_token": "cloud-session"},
+            timeout=3,
+        )
+
+    assert proxy.seen == []
+    assert len(target.seen) == 1
+
+
+def test_full_run_requires_a_disposable_credential_store(monkeypatch, capsys) -> None:
+    module = _load_script()
+    monkeypatch.setattr(
+        module,
+        "_parse_args",
+        lambda: SimpleNamespace(disposable_host_confirmed=False),
+    )
+    monkeypatch.setattr(
+        module,
+        "_monorepo_components",
+        lambda _root: pytest.fail("topology started without confirmation"),
+    )
+
+    assert module.main() == 2
+    assert "credential store" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -279,10 +442,8 @@ def test_event_type_count_reads_durable_git_events(tmp_path: Path) -> None:
     assert module._event_type_count(tmp_path, "create_product") == 1
 
 
-def test_pair_daemon_uses_pending_local_confirmation_flow(monkeypatch) -> None:
-    module = _load_script()
-    requests: list[tuple[str, str, dict[str, object]]] = []
-    responses = iter(
+def _pairing_responses(module, decision_message: str):
+    return iter(
         (
             module.HttpResult(
                 202,
@@ -295,7 +456,13 @@ def test_pair_daemon_uses_pending_local_confirmation_flow(monkeypatch) -> None:
                 b'{"status":"pending","local_confirmation_nonce":"local-nonce-1"}',
                 {},
             ),
-            module.HttpResult(200, b'{"status":"approved"}', {}),
+            module.HttpResult(
+                200,
+                json.dumps(
+                    {"status": "approved", "message": decision_message}
+                ).encode(),
+                {},
+            ),
             module.HttpResult(
                 200,
                 b'{"status":"approved","session_token":"session-1"}',
@@ -304,13 +471,28 @@ def test_pair_daemon_uses_pending_local_confirmation_flow(monkeypatch) -> None:
         )
     )
 
+
+def test_pair_daemon_sends_team_and_token_and_requires_cloud_enrollment(
+    monkeypatch,
+) -> None:
+    module = _load_script()
+    requests: list[tuple[str, str, dict[str, object]]] = []
+    responses = _pairing_responses(
+        module, "Pairing approved (pairing_id=p-1). Enrollment: enrolled:created."
+    )
+
     def fake_http(method: str, url: str, **kwargs: object):
         requests.append((method, url, kwargs))
         return next(responses)
 
     monkeypatch.setattr(module, "_http", fake_http)
 
-    token, evidence = module._pair_daemon(37373, "account-1")
+    token, evidence = module._pair_daemon(
+        37373,
+        "account-1",
+        team_id="team-1",
+        cloud_access_token="cloud-token-1",
+    )
 
     assert token == "session-1"
     assert evidence == b'{"status":"approved","session_token":"session-1"}'
@@ -320,6 +502,8 @@ def test_pair_daemon_uses_pending_local_confirmation_flow(monkeypatch) -> None:
         "cloud_account_id": "account-1",
         "csrf_token": requests[0][2]["payload"]["csrf_token"],
         "client_protocol_version": module.HOSTED_BRIDGE_PROTOCOL_VERSION,
+        "team_id": "team-1",
+        "cloud_access_token": "cloud-token-1",
     }
     assert requests[1][1].endswith("/api/v1/hosted-bridge/pair/pending/handle-1")
     assert requests[2][2]["payload"] == {
@@ -331,6 +515,215 @@ def test_pair_daemon_uses_pending_local_confirmation_flow(monkeypatch) -> None:
     assert "poll_proof=proof-1" in requests[3][1]
     assert "cloud_account_id=account-1" in requests[3][1]
     assert requests[3][2]["headers"] == {"origin": module.TRUSTED_BRIDGE_ORIGIN}
+
+
+def test_pair_daemon_fails_closed_when_cloud_enrollment_fails(monkeypatch) -> None:
+    module = _load_script()
+    responses = _pairing_responses(
+        module,
+        "Pairing approved (pairing_id=p-1). Enrollment failed closed: "
+        "proof signing key unavailable: keychain not found.",
+    )
+    monkeypatch.setattr(module, "_http", lambda *_args, **_kwargs: next(responses))
+
+    with pytest.raises(
+        module.TopologyError, match="proof signing key unavailable"
+    ) as failure:
+        module._pair_daemon(
+            37373,
+            "account-1",
+            team_id="team-1",
+            cloud_access_token="cloud-token-1",
+        )
+    assert "cloud-token-1" not in str(failure.value)
+
+
+def test_pairing_without_team_or_token_is_refused(monkeypatch) -> None:
+    module = _load_script()
+    sent: list[dict[str, object]] = []
+    kinds = {
+        "team_id": "MissingTeamId",
+        "cloud_access_token": "MissingCloudAccessToken",
+    }
+
+    def fake_http(method: str, url: str, **kwargs: object):
+        payload = kwargs["payload"]
+        sent.append(payload)
+        missing = next(field for field in kinds if field not in payload)
+        return module.HttpResult(400, json.dumps({"kind": kinds[missing]}).encode(), {})
+
+    monkeypatch.setattr(module, "_http", fake_http)
+
+    evidence = module._check_pairing_requires_team(
+        37373,
+        "account-1",
+        team_id="team-1",
+        cloud_access_token="cloud-token-1",
+    )
+
+    assert evidence == {
+        "without_team": {"status": 400, "kind": "MissingTeamId"},
+        "without_cloud_credential": {
+            "status": 400,
+            "kind": "MissingCloudAccessToken",
+        },
+    }
+    assert "team_id" not in sent[0] and sent[0]["cloud_access_token"]
+    assert "cloud_access_token" not in sent[1] and sent[1]["team_id"]
+    assert "cloud-token-1" not in json.dumps(evidence)
+    module._assert_receipt_safe({"pairing_contract": evidence})
+
+
+def test_pairing_accepted_without_team_fails_closed(monkeypatch) -> None:
+    module = _load_script()
+    monkeypatch.setattr(
+        module,
+        "_http",
+        lambda *_args, **_kwargs: module.HttpResult(
+            202, b'{"status":"pending","request_handle":"h"}', {}
+        ),
+    )
+
+    with pytest.raises(module.TopologyError, match="without its team") as failure:
+        module._check_pairing_requires_team(
+            37373,
+            "account-1",
+            team_id="team-1",
+            cloud_access_token="cloud-token-1",
+        )
+    module._assert_receipt_safe({"failure": str(failure.value)})
+
+
+def test_pairing_accepted_without_cloud_credential_keeps_a_receipt(
+    monkeypatch,
+) -> None:
+    module = _load_script()
+    responses = iter(
+        (
+            module.HttpResult(400, b'{"kind":"MissingTeamId"}', {}),
+            module.HttpResult(202, b'{"status":"pending","request_handle":"h"}', {}),
+        )
+    )
+    monkeypatch.setattr(module, "_http", lambda *_args, **_kwargs: next(responses))
+
+    with pytest.raises(module.TopologyError, match="Cloud credential") as failure:
+        module._check_pairing_requires_team(
+            37373,
+            "account-1",
+            team_id="team-1",
+            cloud_access_token="cloud-token-1",
+        )
+    module._assert_receipt_safe({"failure": str(failure.value)})
+
+
+def test_pairing_team_comes_from_cloud_tenancy(monkeypatch) -> None:
+    module = _load_script()
+    calls: list[tuple[str, str, dict[str, object]]] = []
+
+    def fake_http(method: str, url: str, **kwargs: object):
+        calls.append((method, url, kwargs))
+        return module.HttpResult(
+            200, b'{"user_id":"u-1","team_id":"team-9","source":"created"}', {}
+        )
+
+    monkeypatch.setattr(module, "_http", fake_http)
+
+    team = module._resolve_pairing_team("http://127.0.0.1:4000", "owner-token")
+
+    assert team == "team-9"
+    assert calls[0][0] == "POST"
+    assert calls[0][1] == "http://127.0.0.1:4000/api/v1/auth/pairing-tenancy"
+    assert calls[0][2]["headers"]["authorization"] == "Bearer owner-token"
+
+
+def test_pair_daemon_records_enrollment_it_cannot_run(monkeypatch) -> None:
+    module = _load_script()
+    responses = _pairing_responses(
+        module, "Pairing approved (pairing_id=p-1). Enrollment failed closed: tls."
+    )
+    monkeypatch.setattr(module, "_http", lambda *_args, **_kwargs: next(responses))
+
+    token, _evidence = module._pair_daemon(
+        37373,
+        "account-1",
+        team_id="team-1",
+        cloud_access_token="cloud-token-1",
+        require_enrollment=False,
+    )
+
+    assert token == "session-1"
+
+
+def test_unresolved_pairing_team_fails_closed(monkeypatch) -> None:
+    module = _load_script()
+    monkeypatch.setattr(
+        module,
+        "_http",
+        lambda *_args, **_kwargs: module.HttpResult(
+            409, b'{"detail":{"kind":"PairingVerifiedDomainRequired"}}', {}
+        ),
+    )
+
+    with pytest.raises(module.TopologyError, match="tenancy") as failure:
+        module._resolve_pairing_team("http://127.0.0.1:4000", "owner-token")
+    assert "owner-token" not in str(failure.value)
+
+
+def test_daemon_enrolls_against_the_disposable_cloud(monkeypatch, tmp_path) -> None:
+    module = _load_script()
+    started: list[dict[str, str]] = []
+
+    def fake_start(name, command, *, cwd, env, log_dir):
+        started.append(env)
+        return SimpleNamespace(name=name)
+
+    monkeypatch.setattr(module, "_start_process", fake_start)
+    monkeypatch.setattr(module, "_wait_http", lambda *_args, **_kwargs: None)
+
+    module._start_daemon(
+        binary=tmp_path / "bicameral",
+        workspace=tmp_path,
+        home=tmp_path / "home",
+        name="daemon-a",
+        port=37373,
+        log_dir=tmp_path,
+        cloud_origin="http://127.0.0.1:4000",
+    )
+
+    assert started[0]["BICAMERAL_CLOUD_ORIGIN"] == "http://127.0.0.1:4000"
+
+
+def _git(cwd: Path, *arguments: str) -> str:
+    import subprocess
+
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *arguments],
+        cwd=cwd,
+        check=True,
+        capture_output=True,
+        text=True,
+    ).stdout.strip()
+
+
+def test_components_come_from_one_monorepo_commit(tmp_path: Path) -> None:
+    module = _load_script()
+    for component in ("apps/bot", "packages/mcp", "services/cloud"):
+        (tmp_path / component).mkdir(parents=True)
+        (tmp_path / component / "README.md").write_text("x\n", encoding="utf-8")
+    _git(tmp_path, "init", "-q", "-b", "main")
+    _git(tmp_path, "add", ".")
+    _git(tmp_path, "commit", "-q", "-m", "init")
+    head = _git(tmp_path, "rev-parse", "HEAD")
+
+    components = module._monorepo_components(tmp_path / "services" / "cloud")
+
+    assert components.bot == tmp_path / "apps" / "bot"
+    assert components.mcp == tmp_path / "packages" / "mcp"
+    assert components.commits == {"cloud": head, "bot": head, "mcp": head}
+
+    (tmp_path / "apps" / "bot" / "README.md").write_text("changed\n", encoding="utf-8")
+    with pytest.raises(module.TopologyError, match="uncommitted"):
+        module._monorepo_components(tmp_path / "services" / "cloud")
 
 
 def test_browser_pairing_approves_the_pending_request_locally(monkeypatch) -> None:
@@ -458,10 +851,28 @@ def test_acceptance_surface_covers_daemon_disconnect_recovery() -> None:
     for token in (
         'data-testid="daemon-disconnect-scrim"',
         "Local daemon disconnected",
-        "Go to pairing",
         "/api/v1/hosted-bridge/projects",
     ):
         assert token in module.TERMINAL_ACCEPTANCE_SURFACE
+
+
+def test_acceptance_surface_does_not_depend_on_recovery_button_text(
+    tmp_path: Path,
+) -> None:
+    module = _load_script()
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    surface = "\n".join(module.TERMINAL_ACCEPTANCE_SURFACE)
+    for label in ("Go to pairing", "Reconnect device", "Pair again"):
+        (assets / "index.js").write_text(
+            f"{surface}\n<button>{label}</button>", encoding="utf-8"
+        )
+        module._validate_terminal_acceptance_surface(tmp_path)
+    assert all(
+        label not in token
+        for token in module.TERMINAL_ACCEPTANCE_SURFACE
+        for label in ("Go to pairing", "Reconnect device")
+    )
 
 
 def test_terminal_surface_drift_detects_missing_disconnect_dialog(
@@ -512,3 +923,73 @@ def test_factory_attestation_workflow_targets_this_validation_run() -> None:
         }
         & payload.keys()
     )
+
+
+class _RecoveryPage:
+    def __init__(self, url: str, handoff: str | None) -> None:
+        self.url = url
+        self.handoff = handoff
+        self.selectors: list[str] = []
+
+    def wait_for_url(self, predicate, *, timeout: int) -> None:
+        assert predicate(self.url)
+
+    def wait_for_selector(self, selector: str, **_options: object) -> None:
+        self.selectors.append(selector)
+
+    def evaluate(self, _script: str) -> str | None:
+        return self.handoff
+
+
+def test_recovery_to_connect_must_clear_the_stale_handoff() -> None:
+    module = _load_script()
+    origin = "https://localhost:8443"
+    page = _RecoveryPage(f"{origin}/connect", handoff=None)
+
+    outcome = module._await_pairing_recovery(
+        page, origin, stale_handoff="stale", label="recovery"
+    )
+
+    assert outcome == "connect"
+    assert page.selectors == ["#status-card"]
+    with pytest.raises(module.TopologyError, match="stale hosted handoff"):
+        module._await_pairing_recovery(
+            _RecoveryPage(f"{origin}/connect", handoff="stale"),
+            origin,
+            stale_handoff="stale",
+            label="recovery",
+        )
+
+
+def test_recovery_through_restore_must_issue_a_new_handoff() -> None:
+    module = _load_script()
+    origin = "https://localhost:8443"
+
+    outcome = module._await_pairing_recovery(
+        _RecoveryPage(f"{origin}/app", handoff="fresh"),
+        origin,
+        stale_handoff="stale",
+        label="recovery",
+    )
+
+    assert outcome == "restored"
+    with pytest.raises(module.TopologyError, match="stale hosted handoff"):
+        module._await_pairing_recovery(
+            _RecoveryPage(f"{origin}/app", handoff="stale"),
+            origin,
+            stale_handoff="stale",
+            label="recovery",
+        )
+
+
+def test_recovery_never_lands_on_the_removed_dashboard_route() -> None:
+    module = _load_script()
+    origin = "https://localhost:8443"
+
+    with pytest.raises(AssertionError):
+        module._await_pairing_recovery(
+            _RecoveryPage(f"{origin}/dashboard", handoff=None),
+            origin,
+            stale_handoff="stale",
+            label="recovery",
+        )

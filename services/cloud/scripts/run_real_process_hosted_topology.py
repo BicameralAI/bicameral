@@ -43,7 +43,6 @@ TERMINAL_ACCEPTANCE_SURFACE = (
     'data-testid="join-retry"',
     'data-testid="daemon-disconnect-scrim"',
     "Local daemon disconnected",
-    "Go to pairing",
     "bicameral_hosted_product_create_v1:",
     "/api/v1/hosted-bridge/command",
     "/api/v1/hosted-bridge/product-join",
@@ -67,6 +66,10 @@ FORBIDDEN_RECEIPT_TOKENS = (
     "workspace_path",
 )
 GENERATED_DASHBOARD_METADATA = frozenset({"version.json", "release-identity.json"})
+# The disconnect dialog has one action. Select it by structure, not by its label.
+DISCONNECT_RECOVERY_ACTION = (
+    '[data-testid="daemon-disconnect-scrim"] [role="dialog"] button'
+)
 
 
 class TopologyError(RuntimeError):
@@ -287,6 +290,28 @@ def _tree_digest(root: Path, *, exclude: frozenset[str] = frozenset()) -> str:
     return hasher.hexdigest()
 
 
+class _RefuseRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        raise TopologyError(f"harness refused an HTTP redirect (HTTP {code})")
+
+
+def _harness_opener(*, verify_tls: bool) -> urllib.request.OpenerDirector:
+    """Build the one transport for harness requests.
+
+    Requests carry the Cloud session and pairing credentials, so they never
+    use environment proxies and never follow a redirect.
+    """
+
+    context = None
+    if not verify_tls:
+        context = ssl._create_unverified_context()  # noqa: S323 # nosec B323 # opt-in only via verify_tls=False for local/self-signed journey targets; TLS verified by default
+    return urllib.request.build_opener(
+        urllib.request.ProxyHandler({}),
+        _RefuseRedirect(),
+        urllib.request.HTTPSHandler(context=context),
+    )
+
+
 def _http(
     method: str,
     url: str,
@@ -308,11 +333,8 @@ def _http(
         method=method,
     )
     try:
-        context = None
-        if url.startswith("https://") and not verify_tls:
-            context = ssl._create_unverified_context()  # noqa: S323 # nosec B323 # opt-in only via verify_tls=False for local/self-signed journey targets; TLS verified by default
-        with urllib.request.urlopen(  # nosec B310 # internal process-harness request; scheme is not attacker-controlled
-            request, timeout=timeout, context=context
+        with _harness_opener(verify_tls=verify_tls).open(  # nosec B310 # internal process-harness request; scheme is not attacker-controlled
+            request, timeout=timeout
         ) as response:
             return HttpResult(
                 status=response.status,
@@ -392,41 +414,43 @@ def _stop_process(managed: ManagedProcess) -> None:
     managed.log.close()
 
 
-def _clone_or_validate(
-    *,
-    supplied: Path | None,
-    destination: Path,
-    repository: str,
-    ref: str,
-    label: str,
-) -> Path:
-    if supplied is not None:
-        checkout = supplied.resolve()
-        if not (checkout / ".git").is_dir():
-            raise TopologyError(f"{label} checkout is not a Git repository")
-        status = _run(
-            ["git", "status", "--porcelain"],
-            cwd=checkout,
-            label=f"inspect {label} checkout",
-        ).stdout
-        if status.strip():
-            raise TopologyError(f"{label} checkout contains uncommitted changes")
-        return checkout
-    _run(
+@dataclass(frozen=True)
+class MonorepoComponents:
+    bot: Path
+    mcp: Path
+    commits: dict[str, str]
+
+
+def _monorepo_components(cloud_root: Path) -> MonorepoComponents:
+    """Resolve Bot and MCP beside Cloud and pin all three to one clean commit."""
+
+    root = cloud_root.resolve().parents[1]
+    bot = root / "apps" / "bot"
+    mcp = root / "packages" / "mcp"
+    status = _run(
         [
             "git",
-            "clone",
-            "--depth",
-            "1",
-            "--branch",
-            ref,
-            f"https://github.com/{repository}.git",
-            str(destination),
+            "status",
+            "--porcelain",
+            "--",
+            "apps/bot",
+            "packages/mcp",
+            "services/cloud",
         ],
-        timeout=300,
-        label=f"clone {label}",
+        cwd=root,
+        label="inspect monorepo components",
+    ).stdout
+    if status.strip():
+        raise TopologyError(
+            "monorepo components contain uncommitted changes; "
+            "commit them so the receipt names the exact revision"
+        )
+    commit = _git_sha(root)
+    return MonorepoComponents(
+        bot=bot,
+        mcp=mcp,
+        commits={"cloud": commit, "bot": commit, "mcp": commit},
     )
-    return destination
 
 
 def _git_sha(repository: Path) -> str:
@@ -584,8 +608,16 @@ def _start_daemon(
     name: str,
     port: int,
     log_dir: Path,
+    cloud_origin: str,
 ) -> ManagedProcess:
-    env = {**os.environ, "HOME": str(home), "RUST_LOG": "info"}
+    # The daemon enrolls its pairing with Cloud at approval. Without this it
+    # would call the production Cloud origin.
+    env = {
+        **os.environ,
+        "HOME": str(home),
+        "RUST_LOG": "info",
+        "BICAMERAL_CLOUD_ORIGIN": cloud_origin,
+    }
     managed = _start_process(
         name,
         [str(binary), "--workspace", str(workspace), "gateway", "start"],
@@ -1276,10 +1308,9 @@ def _prepare_cloud_runtime(
             raise TopologyError("vendored Cloud dashboard provenance is malformed") from exc
         if not isinstance(metadata, dict):
             raise TopologyError("vendored Cloud dashboard provenance is malformed")
-        if metadata.get("bot_commit") != bot_commit:
-            raise TopologyError(
-                "vendored Cloud dashboard does not select the exact Bot commit"
-            )
+        # The committed provenance names a commit of the retired Bot
+        # repository, which no monorepo commit can equal. The bundle digest
+        # identifies the build instead.
         vendored_digest = _tree_digest(
             dashboard_destination,
             exclude=GENERATED_DASHBOARD_METADATA,
@@ -1329,11 +1360,12 @@ def _prepare_cloud_runtime(
         exclude=GENERATED_DASHBOARD_METADATA,
     )
     metadata = {
-        "source_repository": "BicameralAI/bicameral-bot",
-        "bot_commit": bot_commit,
+        "provenance_scope": "disposable-test-runtime",
+        "source_repository": "BicameralAI/bicameral",
+        "source_revision": bot_commit,
         "bundle_sha256": bundle_digest,
         "hosted_bridge_contract_sha256": contract_digest,
-        "source_run_url": f"https://github.com/BicameralAI/bicameral-bot/commit/{bot_commit}",
+        "source_run_url": f"https://github.com/BicameralAI/bicameral/commit/{bot_commit}",
         "built_at": _now(),
     }
     if not use_vendored_dashboard:
@@ -1516,17 +1548,87 @@ def _daemon_capabilities(port: int) -> dict[str, object]:
     return {str(key): value for key, value in payload.items()}
 
 
-def _start_daemon_pairing(port: int, cloud_account_id: str) -> tuple[str, str]:
+def _resolve_pairing_team(
+    cloud_url: str, access_token: str, *, verify_tls: bool = True
+) -> str:
+    """Resolve the Cloud team the hosted dashboard pairs under (bot#1290)."""
+
+    result = _http(
+        "POST",
+        f"{cloud_url}/api/v1/auth/pairing-tenancy",
+        headers={"authorization": f"Bearer {access_token}"},
+        verify_tls=verify_tls,
+    )
+    _expect_status(result, [200], "Cloud pairing tenancy")
+    payload = result.json()
+    team_id = payload.get("team_id") if isinstance(payload, dict) else None
+    if not isinstance(team_id, str) or not team_id:
+        raise TopologyError("Cloud pairing tenancy omitted its team")
+    return team_id
+
+
+def _pair_request_payload(
+    cloud_account_id: str, *, team_id: str | None, cloud_access_token: str | None
+) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "origin": TRUSTED_BRIDGE_ORIGIN,
+        "cloud_account_id": cloud_account_id,
+        "csrf_token": secrets.token_urlsafe(24),
+        "client_protocol_version": HOSTED_BRIDGE_PROTOCOL_VERSION,
+    }
+    if team_id is not None:
+        payload["team_id"] = team_id
+    if cloud_access_token is not None:
+        payload["cloud_access_token"] = cloud_access_token
+    return payload
+
+
+def _check_pairing_requires_team(
+    port: int, cloud_account_id: str, *, team_id: str, cloud_access_token: str
+) -> dict[str, object]:
+    """Prove the daemon refuses a pair request without its team or Cloud token."""
+
+    evidence: dict[str, object] = {}
+    for missing, kind in (
+        ("team_id", "MissingTeamId"),
+        ("cloud_access_token", "MissingCloudAccessToken"),
+    ):
+        result = _http(
+            "POST",
+            f"http://127.0.0.1:{port}/api/v1/hosted-bridge/pair",
+            headers={"origin": TRUSTED_BRIDGE_ORIGIN},
+            payload=_pair_request_payload(
+                cloud_account_id,
+                team_id=None if missing == "team_id" else team_id,
+                cloud_access_token=(
+                    None if missing == "cloud_access_token" else cloud_access_token
+                ),
+            ),
+        )
+        body = result.json() if result.status == 400 else None
+        observed = body.get("kind") if isinstance(body, dict) else None
+        if result.status != 400 or observed != kind:
+            label = "its team" if missing == "team_id" else "its Cloud credential"
+            raise TopologyError(
+                f"daemon pairing without {label} returned HTTP {result.status}"
+            )
+        key = "without_team" if missing == "team_id" else "without_cloud_credential"
+        evidence[key] = {"status": 400, "kind": kind}
+    return evidence
+
+
+def _start_daemon_pairing(
+    port: int, cloud_account_id: str, *, team_id: str, cloud_access_token: str
+) -> tuple[str, str]:
     pending = _http(
         "POST",
         f"http://127.0.0.1:{port}/api/v1/hosted-bridge/pair",
         headers={"origin": TRUSTED_BRIDGE_ORIGIN},
-        payload={
-            "origin": TRUSTED_BRIDGE_ORIGIN,
-            "cloud_account_id": cloud_account_id,
-            "csrf_token": secrets.token_urlsafe(24),
-            "client_protocol_version": HOSTED_BRIDGE_PROTOCOL_VERSION,
-        },
+        payload=_pair_request_payload(
+            cloud_account_id,
+            team_id=team_id,
+            cloud_access_token=cloud_access_token,
+        ),
     )
     _expect_status(pending, [202], "daemon hosted-bridge pairing request")
     pending_payload = pending.json()
@@ -1544,7 +1646,7 @@ def _start_daemon_pairing(port: int, cloud_account_id: str) -> tuple[str, str]:
     return request_handle, poll_proof
 
 
-def _approve_daemon_pairing(port: int, request_handle: str) -> None:
+def _approve_daemon_pairing(port: int, request_handle: str) -> str:
     local_view = _http(
         "GET",
         (
@@ -1578,11 +1680,33 @@ def _approve_daemon_pairing(port: int, request_handle: str) -> None:
         or decision_payload.get("status") != "approved"
     ):
         raise TopologyError("daemon did not approve the local pairing request")
+    message = decision_payload.get("message")
+    return message if isinstance(message, str) else ""
 
 
-def _pair_daemon(port: int, cloud_account_id: str) -> tuple[str, bytes]:
-    request_handle, poll_proof = _start_daemon_pairing(port, cloud_account_id)
-    _approve_daemon_pairing(port, request_handle)
+def _pair_daemon(
+    port: int,
+    cloud_account_id: str,
+    *,
+    team_id: str,
+    cloud_access_token: str,
+    require_enrollment: bool = True,
+) -> tuple[str, bytes]:
+    request_handle, poll_proof = _start_daemon_pairing(
+        port,
+        cloud_account_id,
+        team_id=team_id,
+        cloud_access_token=cloud_access_token,
+    )
+    approval = _approve_daemon_pairing(port, request_handle)
+    # The daemon mints the session even when Cloud enrollment fails, so the
+    # decision message is the only signal that Cloud accepted the pairing.
+    if require_enrollment and "Enrollment: enrolled" not in approval:
+        _, _, reason = approval.partition("Enrollment")
+        raise TopologyError(
+            "daemon pairing did not complete Cloud enrollment: "
+            + (("Enrollment" + reason).strip() if reason else "no enrollment status")
+        )
 
     query = urllib.parse.urlencode(
         {
@@ -1757,6 +1881,44 @@ def _wait_for_selector(
         raise TopologyError(f"{label} timed out waiting for {selector}") from exc
 
 
+def _await_pairing_recovery(
+    page: object,
+    hosted_origin: str,
+    *,
+    stale_handoff: str | None,
+    label: str,
+) -> str:
+    """Wait until the recovery action settles on /connect or, via /restore, /app."""
+    endings = {
+        f"{hosted_origin}/connect": "connect",
+        f"{hosted_origin}/app": "restored",
+    }
+
+    def settled(url: str) -> bool:
+        return url.split("?", 1)[0].split("#", 1)[0] in endings
+
+    page.wait_for_url(settled, timeout=20_000)  # type: ignore[attr-defined]
+    url = page.url  # type: ignore[attr-defined]
+    outcome = endings[url.split("?", 1)[0].split("#", 1)[0]]
+    if outcome == "connect":
+        _wait_for_selector(
+            page,
+            "#status-card",
+            state="visible",
+            timeout=20_000,
+            label=f"{label} connect pairing surface",
+        )
+    handoff = page.evaluate(  # type: ignore[attr-defined]
+        "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
+    )
+    # /connect must start from no handoff; /restore must replace the stale one.
+    if (outcome == "connect" and handoff is not None) or (
+        outcome == "restored" and (not handoff or handoff == stale_handoff)
+    ):
+        raise TopologyError(f"stale hosted handoff survived the {label}")
+    return outcome
+
+
 def _open_paired_browser_page(
     context: object,
     *,
@@ -1766,7 +1928,7 @@ def _open_paired_browser_page(
     setup_page: object | None = None,
     secret_values: list[str] | None = None,
 ) -> object:
-    """Drive the production /dashboard authentication and pairing handoff."""
+    """Drive the production /connect authentication and pairing handoff."""
 
     page = context.new_page()  # type: ignore[attr-defined]
     stub = _supabase_session_stub(access_token)
@@ -1817,7 +1979,7 @@ def _open_paired_browser_page(
         )
     ) as pending_response:
         page.goto(  # type: ignore[attr-defined]
-            f"{hosted_origin}/dashboard", wait_until="networkidle"
+            f"{hosted_origin}/connect", wait_until="networkidle"
         )
     pending = pending_response.value
     if pending.status != 202:
@@ -1889,6 +2051,7 @@ def _run_terminal_user_journey(
     log_dir: Path,
     signing: dict[str, str],
     hosted_origin: str,
+    cloud_origin: str,
     daemon_a: ManagedProcess,
     daemon_b: ManagedProcess,
     processes: list[ManagedProcess],
@@ -1901,8 +2064,8 @@ def _run_terminal_user_journey(
     rendered, the paired daemon is terminated, a real daemon-bound request then
     fails at the network layer, and the SPA must raise exactly one blocking
     "Local daemon disconnected" dialog over the preserved, inert prior screen
-    before "Go to pairing" clears the stale hosted handoff and loads the
-    canonical Cloud /dashboard pairing surface.
+    before its recovery action clears the stale hosted handoff and loads the
+    canonical Cloud /connect pairing surface.
     """
 
     from playwright.sync_api import Error as PlaywrightError
@@ -2111,6 +2274,7 @@ def _run_terminal_user_journey(
                 name="daemon-b-join-ready",
                 port=ports["daemon_b"],
                 log_dir=log_dir,
+                cloud_origin=cloud_origin,
             )
             processes.append(daemon_b)
 
@@ -2211,7 +2375,7 @@ def _run_terminal_user_journey(
                     "expected exactly one dialog on lost join response, saw "
                     f"{join_dialogs}"
                 )
-            peer_page.get_by_role("button", name="Go to pairing").wait_for(
+            peer_page.locator(DISCONNECT_RECOVERY_ACTION).wait_for(
                 state="visible", timeout=10_000
             )
             if not join_response_lost["observed"]:
@@ -2271,24 +2435,16 @@ def _run_terminal_user_journey(
                 f"http://localhost:{ports['daemon_b']}"
                 "/api/v1/hosted-bridge/product-join"
             )
-            peer_page.get_by_role("button", name="Go to pairing").click()
-            peer_page.wait_for_url(f"{hosted_origin}/dashboard", timeout=20_000)
-            _wait_for_selector(
-                peer_page,
-                "#status-card",
-                state="visible",
-                timeout=20_000,
-                label="join-recovery dashboard pairing surface",
+            join_stale_handoff = peer_page.evaluate(
+                "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
             )
-            if (
-                peer_page.evaluate(
-                    "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
-                )
-                is not None
-            ):
-                raise TopologyError(
-                    "stale hosted handoff survived join-recovery pairing"
-                )
+            peer_page.locator(DISCONNECT_RECOVERY_ACTION).click()
+            join_recovery = _await_pairing_recovery(
+                peer_page,
+                hosted_origin,
+                stale_handoff=join_stale_handoff,
+                label="join recovery",
+            )
             peer_page.screenshot(
                 path=str(artifact_dir / "05-join-recovery-pairing.png"),
                 full_page=True,
@@ -2407,7 +2563,7 @@ def _run_terminal_user_journey(
                     "expected exactly one daemon-disconnect dialog, saw "
                     f"{visible_dialogs}"
                 )
-            pairing_action = disconnect_page.get_by_role("button", name="Go to pairing")
+            pairing_action = disconnect_page.locator(DISCONNECT_RECOVERY_ACTION)
             pairing_action.wait_for(state="visible", timeout=10_000)
 
             scrim_visible = disconnect_page.locator(
@@ -2441,21 +2597,12 @@ def _run_terminal_user_journey(
             screenshots += 1
 
             pairing_action.click()
-            disconnect_page.wait_for_url(f"{hosted_origin}/dashboard", timeout=20_000)
-            _wait_for_selector(
+            disconnect_recovery = _await_pairing_recovery(
                 disconnect_page,
-                "#status-card",
-                state="visible",
-                timeout=20_000,
-                label="disconnect-recovery dashboard pairing surface",
+                hosted_origin,
+                stale_handoff=handoff_during,
+                label="disconnect recovery",
             )
-            handoff_after = disconnect_page.evaluate(
-                "() => window.sessionStorage.getItem('bicameral_hosted_bridge')"
-            )
-            if handoff_after is not None:
-                raise TopologyError(
-                    "stale hosted handoff survived the pairing recovery"
-                )
             disconnect_page.screenshot(
                 path=str(artifact_dir / "09-recovered-pairing-surface.png"),
                 full_page=True,
@@ -2492,6 +2639,8 @@ def _run_terminal_user_journey(
                 "background_inert_and_aria_hidden": True,
                 "hosted_handoff_retained_until_pairing_action": True,
                 "go_to_pairing_cleared_stale_hosted_bridge": True,
+                "join_recovery_outcome": join_recovery,
+                "disconnect_recovery_outcome": disconnect_recovery,
                 "canonical_dashboard_pairing_surface_reloaded": True,
                 "screenshots": screenshots,
                 "playwright_traces": 3,
@@ -2650,10 +2799,6 @@ def _parse_args() -> argparse.Namespace:
             "Boot, validate, restart/replay, and tear down the real hosted topology."
         )
     )
-    parser.add_argument("--bot-ref", default="main")
-    parser.add_argument("--mcp-ref", default="main")
-    parser.add_argument("--bot-repo", type=Path)
-    parser.add_argument("--mcp-repo", type=Path)
     parser.add_argument("--factory-commit")
     parser.add_argument("--receipt", type=Path)
     parser.add_argument(
@@ -2669,11 +2814,28 @@ def _parse_args() -> argparse.Namespace:
         action="store_true",
         help="exercise Cloud's committed SPA bytes and require them to equal the exact Bot build",
     )
+    parser.add_argument(
+        "--disposable-host-confirmed",
+        action="store_true",
+        help=(
+            "confirm a disposable OS account or VM with its own credential store; "
+            "a temporary HOME does not isolate the daemon keyring entries"
+        ),
+    )
     return parser.parse_args()
 
 
 def main() -> int:
     args = _parse_args()
+    # Keyring entries have fixed names, so a temporary HOME does not keep the
+    # daemons away from the operator's real entries (#109).
+    if not args.disposable_host_confirmed:
+        print(
+            "The full topology requires --disposable-host-confirmed: run it in a "
+            "disposable OS account or VM with its own credential store.",
+            file=sys.stderr,
+        )
+        return 2
     if args.terminal_user_journey and sys.version_info[:2] != (3, 11):
         raise TopologyError("terminal user journey must be launched with Python 3.11")
     cloud_root = Path(__file__).resolve().parents[1]
@@ -2732,25 +2894,10 @@ def main() -> int:
                 raise TopologyError(f"required executable is unavailable: {command}")
         _run(["docker", "info"], timeout=30, label="verify Docker")
 
-        bot_root = _clone_or_validate(
-            supplied=args.bot_repo,
-            destination=work_root / "bicameral-bot",
-            repository="BicameralAI/bicameral-bot",
-            ref=args.bot_ref,
-            label="bot",
-        )
-        mcp_root = _clone_or_validate(
-            supplied=args.mcp_repo,
-            destination=work_root / "bicameral-mcp",
-            repository="BicameralAI/bicameral-mcp",
-            ref=args.mcp_ref,
-            label="MCP",
-        )
-        commits = {
-            "cloud": _git_sha(cloud_root),
-            "bot": _git_sha(bot_root),
-            "mcp": _git_sha(mcp_root),
-        }
+        components = _monorepo_components(cloud_root)
+        bot_root = components.bot
+        mcp_root = components.mcp
+        commits = dict(components.commits)
         if args.factory_commit:
             if not re.fullmatch(r"[0-9a-f]{40}", args.factory_commit):
                 raise TopologyError("factory commit must be a full lowercase SHA")
@@ -2872,15 +3019,16 @@ def main() -> int:
             tls_certificate=tls_certificate,
         )
         processes.append(cloud_process)
+        cloud_url = (
+            f"https://127.0.0.1:{ports['cloud']}"
+            if args.terminal_user_journey
+            else f"http://127.0.0.1:{ports['cloud']}"
+        )
         cloud_behavior, browser_payloads = _validate_cloud(
             cloud_port=ports["cloud"],
             owner_token=owner_token,
             expected_dashboard=dashboard,
-            base_url=(
-                f"https://127.0.0.1:{ports['cloud']}"
-                if args.terminal_user_journey
-                else None
-            ),
+            base_url=cloud_url if args.terminal_user_journey else None,
             verify_tls=not args.terminal_user_journey,
         )
 
@@ -2912,6 +3060,7 @@ def main() -> int:
             name="daemon-a",
             port=ports["daemon_a"],
             log_dir=log_dir,
+            cloud_origin=cloud_url,
         )
         processes.append(daemon_a)
         daemon_b = _start_daemon(
@@ -2921,13 +3070,47 @@ def main() -> int:
             name="daemon-b",
             port=ports["daemon_b"],
             log_dir=log_dir,
+            cloud_origin=cloud_url,
         )
         processes.append(daemon_b)
         capabilities_a = _daemon_capabilities(ports["daemon_a"])
         capabilities_b = _daemon_capabilities(ports["daemon_b"])
 
-        bridge_a, pair_payload_a = _pair_daemon(ports["daemon_a"], owner_id)
-        bridge_b, pair_payload_b = _pair_daemon(ports["daemon_b"], peer_id)
+        verify_cloud_tls = not args.terminal_user_journey
+        owner_team = _resolve_pairing_team(
+            cloud_url, owner_token, verify_tls=verify_cloud_tls
+        )
+        peer_team = _resolve_pairing_team(
+            cloud_url, peer_token, verify_tls=verify_cloud_tls
+        )
+        pairing_contract = _check_pairing_requires_team(
+            ports["daemon_a"],
+            owner_id,
+            team_id=owner_team,
+            cloud_access_token=owner_token,
+        )
+        # The daemon trusts only public TLS roots, so it cannot enroll against
+        # the self-signed Cloud of the terminal journey.
+        require_enrollment = not args.terminal_user_journey
+        pairing_contract["cloud_enrollment"] = (
+            "required"
+            if require_enrollment
+            else "not_run: daemon cannot verify the self-signed disposable Cloud"
+        )
+        bridge_a, pair_payload_a = _pair_daemon(
+            ports["daemon_a"],
+            owner_id,
+            team_id=owner_team,
+            cloud_access_token=owner_token,
+            require_enrollment=require_enrollment,
+        )
+        bridge_b, pair_payload_b = _pair_daemon(
+            ports["daemon_b"],
+            peer_id,
+            team_id=peer_team,
+            cloud_access_token=peer_token,
+            require_enrollment=require_enrollment,
+        )
         if bridge_a == bridge_b:
             raise TopologyError("daemon bridge sessions were not isolated")
 
@@ -2993,6 +3176,7 @@ def main() -> int:
             name="daemon-a-restarted",
             port=ports["daemon_a"],
             log_dir=log_dir,
+            cloud_origin=cloud_url,
         )
         processes.append(daemon_a)
         after_count, after_digest = _event_state(workspaces[0])
@@ -3034,12 +3218,19 @@ def main() -> int:
                 log_dir=log_dir,
                 signing=signing,
                 hosted_origin=(f"https://app.bicameral-ai.com:{ports['cloud']}"),
+                cloud_origin=cloud_url,
                 daemon_a=daemon_a,
                 daemon_b=daemon_b,
                 processes=processes,
                 secret_values=secret_values,
             )
-            bridge_b, pair_payload_b = _pair_daemon(ports["daemon_b"], peer_id)
+            bridge_b, pair_payload_b = _pair_daemon(
+                ports["daemon_b"],
+                peer_id,
+                team_id=peer_team,
+                cloud_access_token=peer_token,
+                require_enrollment=require_enrollment,
+            )
 
         restart_evidence: dict[str, object] = {
             "schema_version": 1,
@@ -3117,6 +3308,7 @@ def main() -> int:
                 "status": "passed",
                 "components": commits,
                 "dashboard": dashboard,
+                "pairing_contract": pairing_contract,
                 "migrations": {
                     "versions": migrations,
                     "behavioral_validation": database_behavior,
