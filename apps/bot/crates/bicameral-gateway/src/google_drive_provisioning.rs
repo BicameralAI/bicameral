@@ -62,6 +62,17 @@ impl SharedDriveFacts {
     }
 }
 
+/// One direct permission observed on a folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirectPermission {
+    pub id: String,
+    /// Drive permission type: `user`, `group`, `domain` or `anyone`.
+    pub kind: String,
+    pub role: String,
+    /// Normalized email for `user`/`group` permissions.
+    pub email: Option<String>,
+}
+
 /// Typed provisioning failures. Never carries token material.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriveProvisionError {
@@ -164,6 +175,16 @@ pub trait DriveStorageProvisioner: Send + Sync {
         folder_id: &'a str,
         member_email: &'a str,
     ) -> ProvisionFuture<'a, String>;
+
+    /// Every *direct* (non-inherited) permission on a folder, fully
+    /// enumerated. Inherited entries (Shared Drive membership, organizers)
+    /// are excluded here and audited by `verify_shared_drive_organizers`.
+    /// Fails closed on malformed entries, origins or pagination.
+    fn list_direct_permissions<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+    ) -> ProvisionFuture<'a, Vec<DirectPermission>>;
 
     /// Remove a direct permission previously bound to a canonical member.
     /// Revocation is not complete until effective access is checked again.
@@ -737,6 +758,88 @@ impl DriveStorageProvisioner for HttpDriveStorageProvisioner {
                 .filter(|id| !id.trim().is_empty())
                 .map(str::to_owned)
                 .ok_or_else(unresolved)
+        })
+    }
+
+    fn list_direct_permissions<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+    ) -> ProvisionFuture<'a, Vec<DirectPermission>> {
+        Box::pin(async move {
+            let mut page_token: Option<String> = None;
+            let mut seen_tokens = BTreeSet::new();
+            let mut direct = Vec::new();
+            for _ in 0..PERMISSION_PAGE_BUDGET {
+                let mut request = self
+                    .client
+                    .get(format!("{}/files/{}/permissions", self.base_url, folder_id))
+                    .query(&[
+                        ("supportsAllDrives", "true"),
+                        ("pageSize", "100"),
+                        (
+                            "fields",
+                            "nextPageToken,permissions(id,type,role,emailAddress,permissionDetails(inherited))",
+                        ),
+                    ]);
+                if let Some(token) = &page_token {
+                    request = request.query(&[("pageToken", token.as_str())]);
+                }
+                let response = self.send(request, access_token).await?;
+                if response.status().as_u16() != 200 {
+                    return Err(status_error(response.status().as_u16()));
+                }
+                let json = read_json(response).await?;
+                let permissions = json["permissions"].as_array().ok_or_else(|| {
+                    DriveProvisionError::Provider {
+                        safe_message: "Google Drive did not enumerate folder permissions.".into(),
+                    }
+                })?;
+                for permission in permissions {
+                    let malformed = || {
+                        DriveProvisionError::Provider {
+                        safe_message: "Google Drive returned a folder permission that could not be classified.".into(),
+                    }
+                    };
+                    let details = permission["permissionDetails"]
+                        .as_array()
+                        .filter(|details| !details.is_empty())
+                        .ok_or_else(malformed)?;
+                    let mut inherited_flags = details.iter().map(|d| d["inherited"].as_bool());
+                    if inherited_flags.clone().any(|flag| flag.is_none()) {
+                        return Err(malformed());
+                    }
+                    if inherited_flags.all(|flag| flag == Some(true)) {
+                        continue;
+                    }
+                    let id = permission["id"]
+                        .as_str()
+                        .filter(|id| !id.trim().is_empty())
+                        .ok_or_else(malformed)?;
+                    let kind = permission["type"].as_str().ok_or_else(malformed)?;
+                    let role = permission["role"].as_str().ok_or_else(malformed)?;
+                    let email = permission["emailAddress"]
+                        .as_str()
+                        .map(|email| email.trim().to_ascii_lowercase());
+                    if matches!(kind, "user" | "group") && email.is_none() {
+                        return Err(malformed());
+                    }
+                    direct.push(DirectPermission {
+                        id: id.to_string(),
+                        kind: kind.to_string(),
+                        role: role.to_string(),
+                        email,
+                    });
+                }
+                match next_page_token(&json, &mut seen_tokens)? {
+                    Some(next) => page_token = Some(next),
+                    None => return Ok(direct),
+                }
+            }
+            Err(DriveProvisionError::Provider {
+                safe_message: "Google Drive permission enumeration exceeded the safety limit."
+                    .into(),
+            })
         })
     }
 
@@ -1589,6 +1692,14 @@ pub(crate) mod test_support {
             });
             let result = self.grant.clone();
             Box::pin(async move { result })
+        }
+
+        fn list_direct_permissions<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _folder_id: &'a str,
+        ) -> ProvisionFuture<'a, Vec<DirectPermission>> {
+            Box::pin(async move { Ok(Vec::new()) })
         }
 
         fn revoke_member_access<'a>(
@@ -3025,6 +3136,83 @@ mod tests {
                     .await
                     .is_err(),
                 "{token}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn live_direct_permission_listing_skips_inherited_and_normalizes() {
+        let (base, _) = spawn_drive_stub(vec![
+            (
+                200,
+                serde_json::json!({
+                    "permissions": [
+                        {"id": "inh", "type": "user", "role": "organizer",
+                         "emailAddress": "owner@example.com",
+                         "permissionDetails": [{"inherited": true}]},
+                        {"id": "p-1", "type": "user", "role": "writer",
+                         "emailAddress": "Alice@Example.com",
+                         "permissionDetails": [{"inherited": false}]}
+                    ],
+                    "nextPageToken": "next"
+                }),
+            ),
+            (
+                200,
+                serde_json::json!({"permissions": [
+                    {"id": "p-2", "type": "domain", "role": "reader",
+                     "permissionDetails": [{"inherited": true}, {"inherited": false}]}
+                ]}),
+            ),
+        ])
+        .await;
+        let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+        let direct = live
+            .list_direct_permissions("token", "folder-1")
+            .await
+            .unwrap();
+        assert_eq!(
+            direct,
+            vec![
+                DirectPermission {
+                    id: "p-1".into(),
+                    kind: "user".into(),
+                    role: "writer".into(),
+                    email: Some("alice@example.com".into()),
+                },
+                DirectPermission {
+                    id: "p-2".into(),
+                    kind: "domain".into(),
+                    role: "reader".into(),
+                    email: None,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn live_direct_permission_listing_fails_closed_on_unclassifiable_entries() {
+        for page in [
+            serde_json::json!({}),
+            serde_json::json!({"permissions": [{"id": "p", "type": "user", "role": "writer",
+                "emailAddress": "a@example.com"}]}),
+            serde_json::json!({"permissions": [{"id": "p", "type": "user", "role": "writer",
+                "emailAddress": "a@example.com", "permissionDetails": [{}]}]}),
+            serde_json::json!({"permissions": [{"id": " ", "type": "user", "role": "writer",
+                "emailAddress": "a@example.com", "permissionDetails": [{"inherited": false}]}]}),
+            serde_json::json!({"permissions": [{"id": "p", "type": "group", "role": "writer",
+                "permissionDetails": [{"inherited": false}]}]}),
+            serde_json::json!({"permissions": [{"id": "p", "type": "user",
+                "emailAddress": "a@example.com", "permissionDetails": [{"inherited": false}]}]}),
+            serde_json::json!({"permissions": [], "nextPageToken": ""}),
+        ] {
+            let (base, _) = spawn_drive_stub(vec![(200, page.clone())]).await;
+            let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+            assert!(
+                live.list_direct_permissions("token", "folder-1")
+                    .await
+                    .is_err(),
+                "{page}"
             );
         }
     }

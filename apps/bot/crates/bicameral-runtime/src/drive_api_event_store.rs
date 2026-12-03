@@ -715,7 +715,8 @@ mod tests {
         let good = event("00000000-0000-0000-0000-000000000021", 1);
         let other = event("00000000-0000-0000-0000-000000000022", 2);
         let good_name = format!("{}.json", good.id);
-        let cases: Vec<(&str, Vec<(&str, String, Vec<u8>)>)> = vec![
+        type Objects<'a> = Vec<(&'a str, String, Vec<u8>)>;
+        let cases: Vec<(&str, Objects)> = vec![
             (
                 "corrupt marked event",
                 vec![("a", good_name.clone(), br#"{"not":"an event"}"#.to_vec())],
