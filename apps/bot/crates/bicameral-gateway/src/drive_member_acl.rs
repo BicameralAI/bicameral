@@ -11,21 +11,40 @@
 //! [`reconcile_member_acl`] from a route, ticket or browser input.
 //!
 //! What the mechanism guarantees, given a desired set:
-//! - Serialized: the caller must hold the daemon's Drive ACL lock (the
-//!   provisioning lock) for the whole run; the guard is a parameter.
-//! - Identity-bound: the connected Google account must be the folder's
-//!   recorded owner, and the Shared Drive must have no other organizer,
-//!   before any mutation.
-//! - Revoke before grant, so a run never widens access while it narrows it.
+//! - Bound: it acts only on a [`LedgerFolderBinding`] built from daemon
+//!   provisioning output (folder, Shared Drive, owner), never on a supplied
+//!   id. Before any mutation, before granting and around final
+//!   verification it confirms live that the credential is the owner's, the
+//!   folder is exactly the bound folder, not trashed, limited
+//!   (`inheritedPermissionsDisabled`) and located in the bound drive, and
+//!   that the drive has no foreign organizer.
+//! - Serialized within this daemon: the caller must hold the daemon's Drive
+//!   ACL lock for the whole run; the guard is a parameter. Google does not
+//!   support concurrent permission changes from several clients; changes
+//!   made outside the daemon are detected (barrier, final verification),
+//!   not prevented.
+//! - Revocation barrier: every unexpected direct permission is revoked
+//!   first. No grant is sent while any revocation was refused or is
+//!   unresolved, or while a fresh enumeration still shows any permission
+//!   other than the owner and the kept member grants. The run then reports
+//!   `grants_withheld` and keeps its intents for the next run.
 //! - Write-ahead: every intended mutation is durably recorded (and read
 //!   back) before the provider call; an unrecorded intent sends nothing.
+//!   An unreadable journal store is never treated as an empty journal.
 //! - Crash and ambiguity safe: a pending intent is resolved on the next run
 //!   by observing the folder ACL, never by assuming success or failure, so
 //!   a retry neither duplicates a grant nor forgets an applied one.
 //! - Verified: success requires a fresh full enumeration whose direct
-//!   permissions are exactly the owner plus one writer per desired member,
-//!   matching the recorded permission ids, and a clean organizer audit.
-//!   Provider-side propagation of a revocation is not measured here.
+//!   permissions are exactly the owner plus the recorded writer grant per
+//!   member, with the identity, folder-scope and organizer checks passing
+//!   before and after it. Provider-side propagation of a revocation is not
+//!   measured here.
+//!
+//! Activation note: the owner-only ledger revalidation that gates the first
+//! canonical write (`revalidate_ledger_folder`) rejects any direct
+//! non-owner grant. Once member grants exist it must instead accept exactly
+//! the journaled member set; that change belongs to the activation work and
+//! is deliberately not made while this mechanism is disconnected.
 
 use crate::google_drive_provisioning::{
     validated_member_email, DirectPermission, DriveProvisionError, DriveStorageProvisioner,
@@ -68,6 +87,8 @@ pub struct MemberAclBinding {
 pub struct FolderAclJournal {
     /// Google account that owns the folder; fixed on first use.
     pub owner_google_account: String,
+    /// Shared Drive the folder is bound to; fixed on first use.
+    pub drive_id: String,
     /// Member bindings keyed by canonical membership reference.
     #[serde(default)]
     pub members: BTreeMap<String, MemberAclBinding>,
@@ -83,8 +104,11 @@ pub enum AclReconcileError {
     /// The desired set is malformed (invalid identity, the owner listed as
     /// a member, or two members sharing one Google identity).
     InvalidDesiredSet(String),
-    /// The connected Google account is not the folder's recorded owner.
+    /// The connected Google account is not the folder's recorded owner, or
+    /// the journal was recorded for another owner or drive.
     IdentityMismatch,
+    /// The folder is not the bound limited folder in the bound drive.
+    FolderScope(String),
     /// The Shared Drive has a privileged member other than the owner.
     OrganizerAuditFailed(String),
     /// The journal is unreadable, or could not be written and read back.
@@ -106,8 +130,11 @@ pub struct AclReconcileReport {
     pub unresolved: Vec<String>,
     /// Mutations the provider definitely refused.
     pub refused: Vec<String>,
+    /// True when no grant was attempted because a revocation was refused or
+    /// unresolved, or unexpected access remained after revocation.
+    pub grants_withheld: bool,
     /// True only when the final enumeration matched the desired set
-    /// exactly and the organizer audit passed.
+    /// exactly and the identity, folder-scope and organizer checks passed.
     pub verified: bool,
 }
 
@@ -147,10 +174,12 @@ fn load_journals(
                         }
                     }
             })
+            && !journal.drive_id.trim().is_empty()
             && journal
                 .pending_revocations
                 .iter()
-                .all(|id| !id.trim().is_empty());
+                .all(|id| !id.trim().is_empty())
+            && journal_bindings_unique(journal);
         if !well_formed {
             return Err(journal_error(
                 "The recorded Drive member-access journal is inconsistent.",
@@ -158,6 +187,24 @@ fn load_journals(
         }
     }
     Ok(journals)
+}
+
+/// One binding per Google account and one member per permission id. A
+/// member's granted id may also be pending revocation (being removed).
+fn journal_bindings_unique(journal: &FolderAclJournal) -> bool {
+    let mut accounts = BTreeSet::new();
+    let mut permission_ids = BTreeSet::new();
+    for entry in journal.members.values() {
+        if !accounts.insert(entry.google_account.as_str()) {
+            return false;
+        }
+        if let MemberAclState::Granted { permission_id } = &entry.state {
+            if !permission_ids.insert(permission_id.as_str()) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 fn load_journal(
@@ -257,73 +304,186 @@ fn desired_by_email(
     Ok(by_email)
 }
 
-/// Reconcile `folder_id`'s direct permissions to exactly the owner plus one
-/// writer grant per desired member. See the module documentation for the
-/// guarantees and the authority boundary.
+/// The daemon-owned identity of one Product ledger folder: the folder, the
+/// Shared Drive it must live in, and the Google account that owns it.
+///
+/// Built only from daemon provisioning output, never from a route, ticket
+/// or browser value, so a caller cannot point reconciliation at a foreign
+/// folder or drive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LedgerFolderBinding {
+    folder_id: String,
+    drive_id: String,
+    owner_google_account: String,
+}
+
+impl LedgerFolderBinding {
+    /// Bind to a ledger the daemon provisioned and validated.
+    pub fn from_provisioned(
+        ledger: &crate::google_drive_provisioning::ProvisionedLedger,
+    ) -> Option<Self> {
+        let drive_id = ledger.descriptor.drive_id.clone()?;
+        let owner = validated_member_email(&ledger.owner_google_account)?;
+        if ledger.descriptor.folder_id.trim().is_empty() || drive_id.trim().is_empty() {
+            return None;
+        }
+        Some(Self {
+            folder_id: ledger.descriptor.folder_id.clone(),
+            drive_id,
+            owner_google_account: owner,
+        })
+    }
+
+    pub fn folder_id(&self) -> &str {
+        &self.folder_id
+    }
+
+    pub fn drive_id(&self) -> &str {
+        &self.drive_id
+    }
+
+    pub fn owner_google_account(&self) -> &str {
+        &self.owner_google_account
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_tests(folder_id: &str, drive_id: &str, owner: &str) -> Self {
+        Self {
+            folder_id: folder_id.into(),
+            drive_id: drive_id.into(),
+            owner_google_account: owner.into(),
+        }
+    }
+}
+
+fn provider_error(error: DriveProvisionError) -> AclReconcileError {
+    AclReconcileError::Provider(provider_message(&error))
+}
+
+/// Confirm, live, that the credential is the owner's, the folder is the
+/// bound limited folder in the bound drive, and no foreign organizer exists.
+async fn confirm_scope(
+    provisioner: &dyn DriveStorageProvisioner,
+    access_token: &str,
+    binding: &LedgerFolderBinding,
+) -> Result<(), AclReconcileError> {
+    let account = provisioner
+        .account(access_token)
+        .await
+        .map_err(provider_error)?;
+    if validated_member_email(&account.email).as_deref()
+        != Some(binding.owner_google_account.as_str())
+    {
+        return Err(AclReconcileError::IdentityMismatch);
+    }
+    provisioner
+        .confirm_ledger_folder(access_token, &binding.folder_id, &binding.drive_id)
+        .await
+        .map_err(|error| AclReconcileError::FolderScope(provider_message(&error)))?;
+    // A foreign organizer can read limited folders regardless of the ACL;
+    // member scoping is not achievable, so nothing is changed.
+    provisioner
+        .verify_shared_drive_organizers(
+            access_token,
+            &binding.drive_id,
+            &binding.owner_google_account,
+        )
+        .await
+        .map_err(|error| AclReconcileError::OrganizerAuditFailed(provider_message(&error)))
+}
+
+/// Enumerate direct permissions and reject duplicated ids.
+async fn enumerate(
+    provisioner: &dyn DriveStorageProvisioner,
+    access_token: &str,
+    folder_id: &str,
+) -> Result<Vec<DirectPermission>, AclReconcileError> {
+    let observed = provisioner
+        .list_direct_permissions(access_token, folder_id)
+        .await
+        .map_err(provider_error)?;
+    let mut ids = BTreeSet::new();
+    if observed.iter().any(|p| !ids.insert(p.id.as_str())) {
+        return Err(AclReconcileError::Provider(
+            "Google Drive listed one permission twice.".into(),
+        ));
+    }
+    Ok(observed)
+}
+
+/// Direct permissions that are neither the owner nor an allowed member
+/// writer id.
+fn unexpected<'a>(
+    observed: &'a [DirectPermission],
+    owner: &str,
+    allowed: &BTreeMap<String, String>,
+) -> Vec<&'a DirectPermission> {
+    observed
+        .iter()
+        .filter(|p| !is_owner(p, owner))
+        .filter(|p| {
+            !allowed
+                .iter()
+                .any(|(email, id)| *id == p.id && is_member_writer(p, email))
+        })
+        .collect()
+}
+
+/// Reconcile the bound folder's direct permissions to exactly the owner
+/// plus one writer grant per desired member. See the module documentation
+/// for the guarantees and the authority boundary.
 ///
 /// `_serialized` must be a guard of the daemon's Drive ACL lock
-/// (`AppState::drive_provisioning_lock`), held for the whole run.
-#[allow(clippy::too_many_arguments)]
+/// (`AppState::drive_provisioning_lock`), held for the whole run. It
+/// serializes this daemon only: Google does not support concurrent
+/// permission changes from several clients, and changes made outside the
+/// daemon are detected by the barrier and final verification, not
+/// prevented.
 pub async fn reconcile_member_acl(
     _serialized: &tokio::sync::MutexGuard<'_, ()>,
     provisioner: &dyn DriveStorageProvisioner,
     secrets: &dyn bicameral_config::SecretsStore,
     access_token: &str,
-    drive_id: &str,
-    folder_id: &str,
-    owner_google_account: &str,
+    binding: &LedgerFolderBinding,
     desired: &[DesiredMember],
 ) -> Result<AclReconcileReport, AclReconcileError> {
-    let owner =
-        validated_member_email(owner_google_account).ok_or(AclReconcileError::IdentityMismatch)?;
+    let owner = binding.owner_google_account.clone();
+    let folder_id = binding.folder_id.as_str();
     let desired = desired_by_email(&owner, desired)?;
 
-    // Identity binding: the credential in use must be the folder owner's.
-    let account = provisioner
-        .account(access_token)
-        .await
-        .map_err(|error| AclReconcileError::Provider(provider_message(&error)))?;
-    if validated_member_email(&account.email).as_deref() != Some(owner.as_str()) {
-        return Err(AclReconcileError::IdentityMismatch);
-    }
-    // A foreign organizer can read limited folders regardless of the ACL;
-    // member scoping is not achievable, so nothing is changed.
-    provisioner
-        .verify_shared_drive_organizers(access_token, drive_id, &owner)
-        .await
-        .map_err(|error| AclReconcileError::OrganizerAuditFailed(provider_message(&error)))?;
-
     let mut journal = match load_journal(secrets, folder_id)? {
-        Some(journal) if journal.owner_google_account != owner => {
+        Some(journal)
+            if journal.owner_google_account != owner || journal.drive_id != binding.drive_id =>
+        {
             return Err(AclReconcileError::IdentityMismatch)
         }
         Some(journal) => journal,
         None => FolderAclJournal {
             owner_google_account: owner.clone(),
+            drive_id: binding.drive_id.clone(),
             ..Default::default()
         },
     };
-    let mut report = AclReconcileReport::default();
 
-    let observed = provisioner
-        .list_direct_permissions(access_token, folder_id)
-        .await
-        .map_err(|error| AclReconcileError::Provider(provider_message(&error)))?;
+    // Scope gate before any mutation.
+    confirm_scope(provisioner, access_token, binding).await?;
+    let mut report = AclReconcileReport::default();
+    let observed = enumerate(provisioner, access_token, folder_id).await?;
     let observed_ids: BTreeSet<&str> = observed.iter().map(|p| p.id.as_str()).collect();
 
     // 1. Resolve recorded state against what the provider shows now.
-    for (member_ref, binding) in journal.members.clone() {
+    for (member_ref, binding_entry) in journal.members.clone() {
         let observed_writer = observed
             .iter()
-            .find(|p| is_member_writer(p, &binding.google_account));
-        match (&binding.state, observed_writer) {
+            .find(|p| is_member_writer(p, &binding_entry.google_account));
+        match (&binding_entry.state, observed_writer) {
             // A grant whose outcome was unknown (crash or ambiguous answer)
             // took effect: adopt the observed id rather than granting again.
             (MemberAclState::GrantPending, Some(permission)) => {
                 journal.members.insert(
                     member_ref.clone(),
                     MemberAclBinding {
-                        google_account: binding.google_account.clone(),
+                        google_account: binding_entry.google_account.clone(),
                         state: MemberAclState::Granted {
                             permission_id: permission.id.clone(),
                         },
@@ -349,42 +509,31 @@ pub async fn reconcile_member_acl(
         .retain(|id| observed_ids.contains(id.as_str()));
     store_journal(secrets, folder_id, &journal)?;
 
-    // 2. Revoke every direct permission that is neither the owner nor the
-    // one writer grant kept per desired member. Revocation runs first.
+    // 2. Choose the one writer grant kept per desired member (the recorded
+    // id when several exist); every other direct permission is revoked.
     let mut kept: BTreeMap<String, String> = BTreeMap::new();
     for permission in &observed {
-        if is_owner(permission, &owner) {
+        let Some(email) = permission.email.as_deref() else {
+            continue;
+        };
+        if is_owner(permission, &owner)
+            || !desired.contains_key(email)
+            || !is_member_writer(permission, email)
+        {
             continue;
         }
-        if let Some(email) = permission.email.as_deref() {
-            if desired.contains_key(email)
-                && is_member_writer(permission, email)
-                && !kept.contains_key(email)
-            {
-                // Prefer the recorded id when several grants exist.
-                let recorded = journal.members.values().any(|binding| {
-                    binding.google_account == email
-                        && binding.state
-                            == MemberAclState::Granted {
-                                permission_id: permission.id.clone(),
-                            }
-                });
-                let others_recorded = observed.iter().any(|other| {
-                    other.id != permission.id
-                        && is_member_writer(other, email)
-                        && journal.members.values().any(|binding| {
-                            binding.state
-                                == MemberAclState::Granted {
-                                    permission_id: other.id.clone(),
-                                }
-                        })
-                });
-                if recorded || !others_recorded {
-                    kept.insert(email.to_string(), permission.id.clone());
-                    continue;
-                }
-            }
+        let recorded = journal.members.values().any(|entry| {
+            entry.google_account == email
+                && entry.state
+                    == MemberAclState::Granted {
+                        permission_id: permission.id.clone(),
+                    }
+        });
+        if recorded || !kept.contains_key(email) {
+            kept.insert(email.to_string(), permission.id.clone());
         }
+    }
+    for permission in unexpected(&observed, &owner, &kept) {
         journal.pending_revocations.insert(permission.id.clone());
         store_journal(secrets, folder_id, &journal)?;
         match provisioner
@@ -393,8 +542,8 @@ pub async fn reconcile_member_acl(
         {
             Ok(()) => {
                 journal.pending_revocations.remove(&permission.id);
-                journal.members.retain(|_, binding| {
-                    binding.state
+                journal.members.retain(|_, entry| {
+                    entry.state
                         != MemberAclState::Granted {
                             permission_id: permission.id.clone(),
                         }
@@ -421,17 +570,41 @@ pub async fn reconcile_member_acl(
         store_journal(secrets, folder_id, &journal)?;
     }
 
+    // Revocation barrier: no grant while any removal was refused or is
+    // unresolved, or while a fresh enumeration still shows any permission
+    // other than the owner and the kept member grants (delayed propagation,
+    // concurrent external change, or a revocation that reported success but
+    // did not take effect). Intents stay journaled for the next run.
+    if !report.unresolved.is_empty() || !report.refused.is_empty() {
+        report.grants_withheld = true;
+        return Ok(report);
+    }
+    confirm_scope(provisioner, access_token, binding).await?;
+    let fresh = enumerate(provisioner, access_token, folder_id).await?;
+    let remaining: Vec<String> = unexpected(&fresh, &owner, &kept)
+        .into_iter()
+        .map(|p| p.id.clone())
+        .collect();
+    if !remaining.is_empty() || kept.values().any(|id| !fresh.iter().any(|p| &p.id == id)) {
+        for id in remaining {
+            journal.pending_revocations.insert(id);
+        }
+        store_journal(secrets, folder_id, &journal)?;
+        report.grants_withheld = true;
+        return Ok(report);
+    }
+
     // 3. Grant each desired member that has no kept writer grant.
     for (email, member_ref) in &desired {
         if let Some(permission_id) = kept.get(email) {
-            let binding = MemberAclBinding {
+            let entry = MemberAclBinding {
                 google_account: email.clone(),
                 state: MemberAclState::Granted {
                     permission_id: permission_id.clone(),
                 },
             };
-            if journal.members.get(member_ref) != Some(&binding) {
-                journal.members.insert(member_ref.clone(), binding);
+            if journal.members.get(member_ref) != Some(&entry) {
+                journal.members.insert(member_ref.clone(), entry);
                 store_journal(secrets, folder_id, &journal)?;
                 if !report.adopted.contains(member_ref) {
                     report.adopted.push(member_ref.clone());
@@ -475,65 +648,49 @@ pub async fn reconcile_member_acl(
         }
     }
 
-    // 4. Verify effective direct access and the organizer boundary.
+    // 4. Verify identity, scope and the exact effective direct ACL.
     report.verified = report.unresolved.is_empty()
         && report.refused.is_empty()
-        && verify_exact_acl(
-            provisioner,
-            access_token,
-            drive_id,
-            folder_id,
-            &owner,
-            &journal,
-        )
-        .await;
+        && verify_exact_acl(provisioner, access_token, binding, &journal).await;
     Ok(report)
 }
 
-/// True when the folder's direct permissions are exactly the owner plus
-/// the recorded writer grant of every journaled member, and the Shared
-/// Drive still has no foreign organizer.
+/// True when the credential is still the owner's, the folder is still the
+/// bound limited folder in the bound drive with no foreign organizer, and
+/// its direct permissions are exactly the owner plus the recorded writer
+/// grant of every journaled member. Scope is confirmed before and after the
+/// enumeration so a change during it is not missed.
 async fn verify_exact_acl(
     provisioner: &dyn DriveStorageProvisioner,
     access_token: &str,
-    drive_id: &str,
-    folder_id: &str,
-    owner: &str,
+    binding: &LedgerFolderBinding,
     journal: &FolderAclJournal,
 ) -> bool {
-    let Ok(observed) = provisioner
-        .list_direct_permissions(access_token, folder_id)
-        .await
-    else {
+    if !journal.pending_revocations.is_empty()
+        || confirm_scope(provisioner, access_token, binding)
+            .await
+            .is_err()
+    {
+        return false;
+    }
+    let Ok(observed) = enumerate(provisioner, access_token, &binding.folder_id).await else {
         return false;
     };
-    let mut expected: BTreeMap<&str, &str> = BTreeMap::new();
-    for binding in journal.members.values() {
-        match &binding.state {
+    let mut expected: BTreeMap<String, String> = BTreeMap::new();
+    for entry in journal.members.values() {
+        match &entry.state {
             MemberAclState::Granted { permission_id } => {
-                expected.insert(permission_id.as_str(), binding.google_account.as_str());
+                expected.insert(entry.google_account.clone(), permission_id.clone());
             }
             MemberAclState::GrantPending => return false,
         }
     }
-    if !journal.pending_revocations.is_empty() {
-        return false;
-    }
-    let mut matched = BTreeSet::new();
-    for permission in &observed {
-        if is_owner(permission, owner) {
-            continue;
-        }
-        match expected.get(permission.id.as_str()) {
-            Some(email) if is_member_writer(permission, email) => {
-                matched.insert(permission.id.as_str());
-            }
-            _ => return false,
-        }
-    }
-    matched.len() == expected.len()
-        && provisioner
-            .verify_shared_drive_organizers(access_token, drive_id, owner)
+    let present = expected
+        .values()
+        .all(|id| observed.iter().any(|p| &p.id == id));
+    present
+        && unexpected(&observed, &binding.owner_google_account, &expected).is_empty()
+        && confirm_scope(provisioner, access_token, binding)
             .await
             .is_ok()
 }
@@ -558,6 +715,9 @@ mod tests {
         /// The provider does not apply the change and the answer is lost.
         LostUnresolved,
         Refuse,
+        /// The provider reports success but the change does not take effect
+        /// (delayed propagation or a lying response).
+        AckNoEffect,
     }
 
     /// Stateful folder-ACL model. Panics if two mutations overlap, which
@@ -572,6 +732,12 @@ mod tests {
         in_flight: AtomicUsize,
         mutations: AtomicUsize,
         pause: std::time::Duration,
+        folder_drive: Mutex<String>,
+        folder_limited: Mutex<bool>,
+        grant_calls: AtomicUsize,
+        list_calls: AtomicUsize,
+        /// Permission injected externally just before the given list call.
+        inject_before_list: Mutex<Option<(usize, DirectPermission)>>,
     }
 
     impl AclModel {
@@ -586,6 +752,11 @@ mod tests {
                 in_flight: AtomicUsize::new(0),
                 mutations: AtomicUsize::new(0),
                 pause: std::time::Duration::ZERO,
+                folder_drive: Mutex::new(DRIVE.into()),
+                folder_limited: Mutex::new(true),
+                grant_calls: AtomicUsize::new(0),
+                list_calls: AtomicUsize::new(0),
+                inject_before_list: Mutex::new(None),
             }
         }
 
@@ -712,6 +883,7 @@ mod tests {
             _f: &'a str,
             member_email: &'a str,
         ) -> ProvisionFuture<'a, String> {
+            self.grant_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
                 self.mutate(|| {
                     let mode = *self.grant_mode.lock().unwrap();
@@ -719,6 +891,7 @@ mod tests {
                     match mode {
                         Mode::Refuse => return Err(DriveProvisionError::Refused),
                         Mode::LostUnresolved => return Err(unresolved()),
+                        Mode::AckNoEffect => return Ok(id),
                         Mode::Apply | Mode::ApplyUnresolved => {
                             self.add(perm(&id, "user", "writer", Some(member_email)));
                         }
@@ -737,8 +910,35 @@ mod tests {
             _t: &'a str,
             _f: &'a str,
         ) -> ProvisionFuture<'a, Vec<DirectPermission>> {
+            let call = self.list_calls.fetch_add(1, Ordering::SeqCst);
+            let inject = self.inject_before_list.lock().unwrap().clone();
+            if let Some((at, permission)) = inject {
+                if at == call {
+                    self.add(permission);
+                }
+            }
             let perms = self.direct();
             Box::pin(async move { Ok(perms) })
+        }
+        fn confirm_ledger_folder<'a>(
+            &'a self,
+            _t: &'a str,
+            folder_id: &'a str,
+            drive_id: &'a str,
+        ) -> ProvisionFuture<'a, ()> {
+            let ok = folder_id == FOLDER
+                && *self.folder_drive.lock().unwrap() == drive_id
+                && *self.folder_limited.lock().unwrap();
+            Box::pin(async move {
+                if ok {
+                    Ok(())
+                } else {
+                    Err(DriveProvisionError::Provider {
+                        safe_message:
+                            "Google Drive did not confirm the bound limited ledger folder.".into(),
+                    })
+                }
+            })
         }
         fn revoke_member_access<'a>(
             &'a self,
@@ -752,6 +952,7 @@ mod tests {
                     match mode {
                         Mode::Refuse => return Err(DriveProvisionError::Refused),
                         Mode::LostUnresolved => return Err(unresolved()),
+                        Mode::AckNoEffect => return Ok(()),
                         Mode::Apply | Mode::ApplyUnresolved => {
                             self.perms.lock().unwrap().retain(|p| p.id != permission_id);
                         }
@@ -781,10 +982,11 @@ mod tests {
     ) -> Result<AclReconcileReport, AclReconcileError> {
         let lock = tokio::sync::Mutex::new(());
         let guard = lock.lock().await;
-        reconcile_member_acl(
-            &guard, model, secrets, "token", DRIVE, FOLDER, OWNER, desired,
-        )
-        .await
+        reconcile_member_acl(&guard, model, secrets, "token", &binding(), desired).await
+    }
+
+    fn binding() -> LedgerFolderBinding {
+        LedgerFolderBinding::for_tests(FOLDER, DRIVE, OWNER)
     }
 
     #[tokio::test]
@@ -978,6 +1180,7 @@ mod tests {
         let secrets = InMemorySecretsStore::new();
         let mut journal = FolderAclJournal {
             owner_google_account: OWNER.into(),
+            drive_id: DRIVE.into(),
             ..Default::default()
         };
         for (member_ref, email) in [("m-1", "alice@example.com"), ("m-2", "bob@example.com")] {
@@ -1090,6 +1293,7 @@ mod tests {
             FOLDER,
             &FolderAclJournal {
                 owner_google_account: "previous-owner@example.com".into(),
+                drive_id: DRIVE.into(),
                 ..Default::default()
             },
         )
@@ -1201,6 +1405,260 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revocation_barrier_withholds_every_grant_until_removal_is_confirmed() {
+        // A drift permission must be removed before bob is granted. Each
+        // revocation outcome other than confirmed removal blocks all grants.
+        for mode in [
+            Mode::Refuse,
+            Mode::LostUnresolved,
+            Mode::ApplyUnresolved,
+            Mode::AckNoEffect,
+        ] {
+            let model = AclModel::new();
+            model.add(perm("drift", "user", "writer", Some("mallory@example.com")));
+            *model.revoke_mode.lock().unwrap() = mode;
+            let secrets = InMemorySecretsStore::new();
+            let report = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")])
+                .await
+                .unwrap();
+            assert!(report.grants_withheld, "{report:?}");
+            assert!(!report.verified);
+            assert_eq!(
+                model.grant_calls.load(Ordering::SeqCst),
+                0,
+                "no grant call while removal is unconfirmed"
+            );
+            let journal = recorded_folder_acl(&secrets, FOLDER).unwrap().unwrap();
+            if mode != Mode::ApplyUnresolved {
+                assert!(
+                    journal.pending_revocations.contains("drift"),
+                    "intent is kept for retry"
+                );
+            }
+
+            // Once removal is confirmed, the next run grants.
+            *model.revoke_mode.lock().unwrap() = Mode::Apply;
+            let retry = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")])
+                .await
+                .unwrap();
+            assert!(retry.verified, "{retry:?}");
+            assert_eq!(
+                model.member_writers(),
+                BTreeSet::from(["bob@example.com".to_string()])
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drift_appearing_during_the_run_withholds_grants() {
+        // The second enumeration (the barrier's fresh read) sees a new
+        // external grant that the first one did not.
+        let model = AclModel::new();
+        *model.inject_before_list.lock().unwrap() =
+            Some((1, perm("late", "domain", "reader", None)));
+        let secrets = InMemorySecretsStore::new();
+        let report = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")])
+            .await
+            .unwrap();
+        assert!(report.grants_withheld, "{report:?}");
+        assert_eq!(model.grant_calls.load(Ordering::SeqCst), 0);
+        assert!(recorded_folder_acl(&secrets, FOLDER)
+            .unwrap()
+            .unwrap()
+            .pending_revocations
+            .contains("late"));
+        // The next run revokes it and then grants.
+        let retry = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")])
+            .await
+            .unwrap();
+        assert!(retry.verified, "{retry:?}");
+        assert!(!model.direct().iter().any(|p| p.id == "late"));
+    }
+
+    #[tokio::test]
+    async fn drift_after_grants_fails_final_verification() {
+        // Injected before the final enumeration (list calls: initial,
+        // barrier, final).
+        let model = AclModel::new();
+        *model.inject_before_list.lock().unwrap() =
+            Some((2, perm("final-drift", "anyone", "reader", None)));
+        let secrets = InMemorySecretsStore::new();
+        let report = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")])
+            .await
+            .unwrap();
+        assert!(!report.verified, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn foreign_or_unlimited_folder_changes_nothing() {
+        let secrets = InMemorySecretsStore::new();
+        let foreign = AclModel::new();
+        *foreign.folder_drive.lock().unwrap() = "another-drive".into();
+        foreign.add(perm("drift", "domain", "writer", None));
+        assert!(matches!(
+            reconcile(&foreign, &secrets, &[member("m-1", "bob@example.com")]).await,
+            Err(AclReconcileError::FolderScope(_))
+        ));
+        assert_eq!(foreign.mutations.load(Ordering::SeqCst), 0);
+
+        let unlimited = AclModel::new();
+        *unlimited.folder_limited.lock().unwrap() = false;
+        assert!(matches!(
+            reconcile(&unlimited, &secrets, &[member("m-1", "bob@example.com")]).await,
+            Err(AclReconcileError::FolderScope(_))
+        ));
+        assert_eq!(unlimited.mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn inheritance_reenabled_after_grants_fails_verification() {
+        // Granting succeeds, then the folder stops being limited before the
+        // final check: direct-set equality alone must not report verified.
+        let model = AclModel::new();
+        let secrets = InMemorySecretsStore::new();
+        reconcile(&model, &secrets, &[member("m-1", "bob@example.com")])
+            .await
+            .unwrap();
+        *model.folder_limited.lock().unwrap() = false;
+        assert!(matches!(
+            reconcile(&model, &secrets, &[member("m-1", "bob@example.com")]).await,
+            Err(AclReconcileError::FolderScope(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn journal_bound_to_another_drive_is_refused() {
+        let secrets = InMemorySecretsStore::new();
+        store_journal(
+            &secrets,
+            FOLDER,
+            &FolderAclJournal {
+                owner_google_account: OWNER.into(),
+                drive_id: "another-drive".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let model = AclModel::new();
+        assert_eq!(
+            reconcile(&model, &secrets, &[member("m-1", "bob@example.com")]).await,
+            Err(AclReconcileError::IdentityMismatch)
+        );
+        assert_eq!(model.mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn journal_with_duplicate_bindings_fails_closed() {
+        for raw in [
+            r#"{"ledger-folder-1":{"owner_google_account":"owner@example.com","drive_id":"drive-1","members":{"a":{"google_account":"x@example.com","state":{"state":"grant_pending"}},"b":{"google_account":"x@example.com","state":{"state":"grant_pending"}}}}}"#,
+            r#"{"ledger-folder-1":{"owner_google_account":"owner@example.com","drive_id":"drive-1","members":{"a":{"google_account":"x@example.com","state":{"state":"granted","permission_id":"p"}},"b":{"google_account":"y@example.com","state":{"state":"granted","permission_id":"p"}}}}}"#,
+            r#"{"ledger-folder-1":{"owner_google_account":"owner@example.com"}}"#,
+        ] {
+            let secrets = InMemorySecretsStore::new();
+            secrets
+                .write_secret(
+                    bicameral_config::connections::connection_keys::GOOGLE_SOURCE_ID,
+                    DRIVE_MEMBER_ACL_JOURNAL_KEY,
+                    raw,
+                )
+                .unwrap();
+            let model = AclModel::new();
+            assert!(
+                matches!(
+                    reconcile(&model, &secrets, &[]).await,
+                    Err(AclReconcileError::Journal(_))
+                ),
+                "{raw}"
+            );
+            assert_eq!(model.mutations.load(Ordering::SeqCst), 0);
+        }
+    }
+
+    /// Store whose checked reads always fail (locked keyring).
+    struct LockedStore;
+    impl SecretsStore for LockedStore {
+        fn read_secret_checked(
+            &self,
+            _s: &str,
+            _k: &str,
+        ) -> Result<Option<String>, bicameral_config::SecretReadError> {
+            Err(bicameral_config::SecretReadError {
+                message: "locked".into(),
+            })
+        }
+        fn write_secret(&self, _s: &str, _k: &str, _v: &str) -> anyhow::Result<()> {
+            panic!("no write may follow an unreadable journal")
+        }
+        fn delete_secret(&self, _s: &str, _k: &str) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn inaccessible_journal_is_not_treated_as_empty() {
+        let model = AclModel::new();
+        model.add(perm("drift", "domain", "writer", None));
+        assert!(matches!(
+            reconcile(&model, &LockedStore, &[member("m-1", "bob@example.com")]).await,
+            Err(AclReconcileError::Journal(_))
+        ));
+        assert_eq!(model.mutations.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn journals_for_other_folders_are_retained() {
+        let secrets = InMemorySecretsStore::new();
+        let journal = |drive: &str| FolderAclJournal {
+            owner_google_account: OWNER.into(),
+            drive_id: drive.into(),
+            ..Default::default()
+        };
+        store_journal(&secrets, "folder-a", &journal("drive-a")).unwrap();
+        store_journal(&secrets, "folder-b", &journal("drive-b")).unwrap();
+        assert_eq!(
+            recorded_folder_acl(&secrets, "folder-a").unwrap(),
+            Some(journal("drive-a"))
+        );
+        assert_eq!(
+            recorded_folder_acl(&secrets, "folder-b").unwrap(),
+            Some(journal("drive-b"))
+        );
+    }
+
+    #[test]
+    fn binding_comes_only_from_a_provisioned_ledger_with_a_drive() {
+        let descriptor =
+            |drive: Option<&str>| bicameral_api::provider_resource::ProviderResourceDescriptor {
+                provider: "google".into(),
+                resource_kind: "drive_folder".into(),
+                folder_id: FOLDER.into(),
+                folder_display_name: "Bicameral".into(),
+                drive_id: drive.map(String::from),
+                mime_type: crate::google_resource_selection::DRIVE_FOLDER_MIME_TYPE.into(),
+                can_add_children: true,
+                can_list_children: Some(true),
+            };
+        let ledger = |drive: Option<&str>, owner: &str| {
+            crate::google_drive_provisioning::ProvisionedLedger {
+                descriptor: descriptor(drive),
+                owner_google_account: owner.into(),
+            }
+        };
+        assert_eq!(
+            LedgerFolderBinding::from_provisioned(&ledger(Some(DRIVE), "Owner@Example.com")),
+            Some(binding())
+        );
+        assert_eq!(
+            LedgerFolderBinding::from_provisioned(&ledger(None, OWNER)),
+            None
+        );
+        assert_eq!(
+            LedgerFolderBinding::from_provisioned(&ledger(Some(DRIVE), "not-an-email")),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn concurrent_grant_and_revocation_are_serialized_by_the_lock() {
         let mut model = AclModel::new();
         model.pause = std::time::Duration::from_millis(15);
@@ -1215,9 +1673,7 @@ mod tests {
                 model.as_ref(),
                 secrets.as_ref(),
                 "token",
-                DRIVE,
-                FOLDER,
-                OWNER,
+                &binding(),
                 &[member("m-1", "alice@example.com")],
             )
             .await
@@ -1241,9 +1697,7 @@ mod tests {
                     model.as_ref(),
                     secrets.as_ref(),
                     "token",
-                    DRIVE,
-                    FOLDER,
-                    OWNER,
+                    &binding(),
                     &desired,
                 )
                 .await

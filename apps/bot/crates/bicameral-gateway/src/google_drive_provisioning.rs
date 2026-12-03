@@ -186,6 +186,17 @@ pub trait DriveStorageProvisioner: Send + Sync {
         folder_id: &'a str,
     ) -> ProvisionFuture<'a, Vec<DirectPermission>>;
 
+    /// Confirm the live identity and scope of a ledger folder: exactly this
+    /// folder id, a folder, explicitly not trashed, limited access enabled
+    /// (`inheritedPermissionsDisabled == true`), and located in exactly
+    /// `drive_id`. Anything else, or anything unreported, fails closed.
+    fn confirm_ledger_folder<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+        drive_id: &'a str,
+    ) -> ProvisionFuture<'a, ()>;
+
     /// Remove a direct permission previously bound to a canonical member.
     /// Revocation is not complete until effective access is checked again.
     /// An already-absent permission (404) is reported as success; the caller
@@ -209,6 +220,9 @@ const DRIVE_CAPABILITY_FIELDS: &str = "id,name,createdTime,capabilities(canAddCh
 /// to about a dozen sequential calls; a single stalled call must fail the
 /// run with a typed message instead of holding the provisioning lock.
 pub const DRIVE_PROVISION_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Permission grantee types Drive documents; anything else is unclassifiable.
+const DIRECT_PERMISSION_TYPES: [&str; 4] = ["user", "group", "domain", "anyone"];
 
 /// Upper bound on permission pages read in one enumeration.
 const PERMISSION_PAGE_BUDGET: usize = 50;
@@ -761,6 +775,44 @@ impl DriveStorageProvisioner for HttpDriveStorageProvisioner {
         })
     }
 
+    fn confirm_ledger_folder<'a>(
+        &'a self,
+        access_token: &'a str,
+        folder_id: &'a str,
+        drive_id: &'a str,
+    ) -> ProvisionFuture<'a, ()> {
+        Box::pin(async move {
+            let request = self
+                .client
+                .get(format!("{}/files/{}", self.base_url, folder_id))
+                .query(&[
+                    ("supportsAllDrives", "true"),
+                    (
+                        "fields",
+                        "id,mimeType,trashed,driveId,inheritedPermissionsDisabled",
+                    ),
+                ]);
+            let response = self.send(request, access_token).await?;
+            if response.status().as_u16() != 200 {
+                return Err(status_error(response.status().as_u16()));
+            }
+            let metadata = read_json(response).await?;
+            if metadata["id"].as_str() != Some(folder_id)
+                || metadata["mimeType"].as_str()
+                    != Some(crate::google_resource_selection::DRIVE_FOLDER_MIME_TYPE)
+                || metadata["trashed"].as_bool() != Some(false)
+                || metadata["inheritedPermissionsDisabled"].as_bool() != Some(true)
+                || metadata["driveId"].as_str() != Some(drive_id)
+            {
+                return Err(DriveProvisionError::Provider {
+                    safe_message: "Google Drive did not confirm the bound limited ledger folder."
+                        .into(),
+                });
+            }
+            Ok(())
+        })
+    }
+
     fn list_direct_permissions<'a>(
         &'a self,
         access_token: &'a str,
@@ -816,8 +868,20 @@ impl DriveStorageProvisioner for HttpDriveStorageProvisioner {
                         .as_str()
                         .filter(|id| !id.trim().is_empty())
                         .ok_or_else(malformed)?;
-                    let kind = permission["type"].as_str().ok_or_else(malformed)?;
-                    let role = permission["role"].as_str().ok_or_else(malformed)?;
+                    let kind = permission["type"]
+                        .as_str()
+                        .filter(|kind| DIRECT_PERMISSION_TYPES.contains(kind))
+                        .ok_or_else(malformed)?;
+                    let role = permission["role"]
+                        .as_str()
+                        .filter(|role| {
+                            PRIVILEGED_DRIVE_ROLES.contains(role)
+                                || NON_PRIVILEGED_DRIVE_ROLES.contains(role)
+                        })
+                        .ok_or_else(malformed)?;
+                    if direct.iter().any(|p: &DirectPermission| p.id == id) {
+                        return Err(malformed());
+                    }
                     let email = permission["emailAddress"]
                         .as_str()
                         .map(|email| email.trim().to_ascii_lowercase());
@@ -1704,6 +1768,14 @@ pub(crate) mod test_support {
             Box::pin(async move { result })
         }
 
+        fn confirm_ledger_folder<'a>(
+            &'a self,
+            _access_token: &'a str,
+            _folder_id: &'a str,
+            _drive_id: &'a str,
+        ) -> ProvisionFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
         fn list_direct_permissions<'a>(
             &'a self,
             _access_token: &'a str,
@@ -3327,6 +3399,76 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn live_ledger_folder_confirmation_requires_exact_limited_folder_in_drive() {
+        let good = serde_json::json!({
+            "id": "folder-1",
+            "mimeType": crate::google_resource_selection::DRIVE_FOLDER_MIME_TYPE,
+            "trashed": false,
+            "driveId": "drive-1",
+            "inheritedPermissionsDisabled": true
+        });
+        let (base, _) = spawn_drive_stub(vec![(200, good.clone())]).await;
+        let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+        live.confirm_ledger_folder("token", "folder-1", "drive-1")
+            .await
+            .unwrap();
+        for (field, value) in [
+            ("id", serde_json::json!("folder-2")),
+            ("mimeType", serde_json::json!("application/json")),
+            ("trashed", serde_json::json!(true)),
+            ("trashed", serde_json::Value::Null),
+            ("driveId", serde_json::json!("drive-2")),
+            ("driveId", serde_json::Value::Null),
+            ("inheritedPermissionsDisabled", serde_json::json!(false)),
+            ("inheritedPermissionsDisabled", serde_json::Value::Null),
+        ] {
+            let mut body = good.clone();
+            body[field] = value.clone();
+            let (base, _) = spawn_drive_stub(vec![(200, body)]).await;
+            let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+            assert!(
+                live.confirm_ledger_folder("token", "folder-1", "drive-1")
+                    .await
+                    .is_err(),
+                "{field}={value}"
+            );
+        }
+        let (base, _) = spawn_drive_stub(vec![(404, serde_json::json!({}))]).await;
+        let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+        assert!(live
+            .confirm_ledger_folder("token", "folder-1", "drive-1")
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn live_direct_permission_listing_rejects_unknown_types_roles_and_duplicates() {
+        let direct = |id: &str, kind: &str, role: &str| {
+            serde_json::json!({"id": id, "type": kind, "role": role,
+                "emailAddress": "a@example.com",
+                "permissionDetails": [{"inherited": false}]})
+        };
+        for permissions in [
+            serde_json::json!([direct("p", "robot", "writer")]),
+            serde_json::json!([direct("p", "user", "superuser")]),
+            serde_json::json!([direct("p", "user", "writer"), direct("p", "user", "reader")]),
+        ] {
+            let (base, _) = spawn_drive_stub(vec![(
+                200,
+                serde_json::json!({"permissions": permissions.clone()}),
+            )])
+            .await;
+            let live = HttpDriveStorageProvisioner::with_base_url(reqwest::Client::new(), base);
+            assert!(
+                live.list_direct_permissions("token", "folder-1")
+                    .await
+                    .is_err(),
+                "{permissions}"
+            );
+        }
     }
 
     #[tokio::test]
