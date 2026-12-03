@@ -13,8 +13,9 @@
 //! What the mechanism guarantees, given a desired set:
 //! - Bound: it acts only on a [`LedgerFolderBinding`] built from daemon
 //!   provisioning output (folder, Shared Drive, owner), never on a supplied
-//!   id. Before any mutation, before granting and around final
-//!   verification it confirms live that the credential is the owner's, the
+//!   id. Before the run, immediately before every individual revocation
+//!   and every individual grant, and around final verification it
+//!   confirms live that the credential is the owner's, the
 //!   folder is exactly the bound folder, not trashed, limited
 //!   (`inheritedPermissionsDisabled`) and located in the bound drive, and
 //!   that the drive has no foreign organizer.
@@ -542,6 +543,10 @@ pub async fn reconcile_member_acl(
         }
     }
     for permission in unexpected(&observed, &owner, &kept) {
+        // Scope gate before every destructive mutation: identity, folder,
+        // drive, limited access and organizers are re-confirmed live, so a
+        // drift after an earlier revocation stops the run before the next.
+        confirm_scope(provisioner, access_token, binding).await?;
         journal.pending_revocations.insert(permission.id.clone());
         store_journal(secrets, folder_id, &journal)?;
         match provisioner
@@ -620,6 +625,12 @@ pub async fn reconcile_member_acl(
             }
             continue;
         }
+        // Scope gate before every provider grant: a change to identity,
+        // folder, drive, limited access or organizers after an earlier
+        // grant stops the run before the next one. Nothing is journaled
+        // for a grant that is not sent. This narrows, but cannot close,
+        // the race with changes made outside the daemon.
+        confirm_scope(provisioner, access_token, binding).await?;
         journal.members.insert(
             member_ref.clone(),
             MemberAclBinding {
@@ -753,6 +764,13 @@ mod tests {
         /// Limited access is lifted externally right after the given list
         /// call (0-based), i.e. in the middle of a run.
         unlimit_after_list: Mutex<Option<usize>>,
+        /// Limited access is lifted externally right after the given
+        /// (0-based) grant call has applied.
+        unlimit_after_grant: Mutex<Option<usize>>,
+        /// A foreign organizer appears right after the given (0-based)
+        /// revoke call has applied.
+        foreign_organizer_after_revoke: Mutex<Option<usize>>,
+        revoke_calls: AtomicUsize,
     }
 
     impl AclModel {
@@ -773,6 +791,9 @@ mod tests {
                 list_calls: AtomicUsize::new(0),
                 inject_before_list: Mutex::new(None),
                 unlimit_after_list: Mutex::new(None),
+                unlimit_after_grant: Mutex::new(None),
+                foreign_organizer_after_revoke: Mutex::new(None),
+                revoke_calls: AtomicUsize::new(0),
             }
         }
 
@@ -899,8 +920,9 @@ mod tests {
             _f: &'a str,
             member_email: &'a str,
         ) -> ProvisionFuture<'a, String> {
-            self.grant_calls.fetch_add(1, Ordering::SeqCst);
+            let call = self.grant_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
+                let unlimit = *self.unlimit_after_grant.lock().unwrap() == Some(call);
                 self.mutate(|| {
                     let mode = *self.grant_mode.lock().unwrap();
                     let id = format!("perm-{}", self.next_id.fetch_add(1, Ordering::SeqCst));
@@ -910,6 +932,9 @@ mod tests {
                         Mode::AckNoEffect => return Ok(id),
                         Mode::Apply | Mode::ApplyUnresolved => {
                             self.add(perm(&id, "user", "writer", Some(member_email)));
+                            if unlimit {
+                                *self.folder_limited.lock().unwrap() = false;
+                            }
                         }
                     }
                     if mode == Mode::ApplyUnresolved {
@@ -965,7 +990,9 @@ mod tests {
             _f: &'a str,
             permission_id: &'a str,
         ) -> ProvisionFuture<'a, ()> {
+            let call = self.revoke_calls.fetch_add(1, Ordering::SeqCst);
             Box::pin(async move {
+                let foreign = *self.foreign_organizer_after_revoke.lock().unwrap() == Some(call);
                 self.mutate(|| {
                     let mode = *self.revoke_mode.lock().unwrap();
                     match mode {
@@ -974,6 +1001,9 @@ mod tests {
                         Mode::AckNoEffect => return Ok(()),
                         Mode::Apply | Mode::ApplyUnresolved => {
                             self.perms.lock().unwrap().retain(|p| p.id != permission_id);
+                            if foreign {
+                                *self.organizers_ok.lock().unwrap() = false;
+                            }
                         }
                     }
                     if mode == Mode::ApplyUnresolved {
@@ -1541,6 +1571,56 @@ mod tests {
             .unwrap();
         assert_eq!(model.grant_calls.load(Ordering::SeqCst), 1);
         assert!(!report.verified, "{report:?}");
+    }
+
+    #[tokio::test]
+    async fn scope_lost_after_the_first_grant_stops_the_second() {
+        let model = AclModel::new();
+        *model.unlimit_after_grant.lock().unwrap() = Some(0);
+        let secrets = InMemorySecretsStore::new();
+        let outcome = reconcile(
+            &model,
+            &secrets,
+            &[
+                member("m-1", "alice@example.com"),
+                member("m-2", "bob@example.com"),
+            ],
+        )
+        .await;
+        assert!(
+            matches!(outcome, Err(AclReconcileError::FolderScope(_))),
+            "{outcome:?}"
+        );
+        // Exactly one provider grant was sent; the second never was.
+        assert_eq!(model.grant_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(model.mutations.load(Ordering::SeqCst), 1);
+        assert_eq!(model.member_writers().len(), 1);
+        // Journal: the sent grant is recorded as granted, the unsent one has
+        // no pending intent.
+        let journal = recorded_folder_acl(&secrets, FOLDER).unwrap().unwrap();
+        let states: Vec<&MemberAclState> =
+            journal.members.values().map(|entry| &entry.state).collect();
+        assert_eq!(states.len(), 1, "{journal:?}");
+        assert!(matches!(states[0], MemberAclState::Granted { .. }));
+        assert!(journal.pending_revocations.is_empty());
+    }
+
+    #[tokio::test]
+    async fn scope_lost_after_the_first_revocation_stops_the_second() {
+        let model = AclModel::new();
+        model.add(perm("ext-1", "user", "writer", Some("eve@example.com")));
+        model.add(perm("ext-2", "domain", "reader", None));
+        *model.foreign_organizer_after_revoke.lock().unwrap() = Some(0);
+        let secrets = InMemorySecretsStore::new();
+        let outcome = reconcile(&model, &secrets, &[member("m-1", "bob@example.com")]).await;
+        assert!(
+            matches!(outcome, Err(AclReconcileError::OrganizerAuditFailed(_))),
+            "{outcome:?}"
+        );
+        assert_eq!(model.revoke_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(model.mutations.load(Ordering::SeqCst), 1);
+        assert_eq!(model.grant_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(model.direct().len(), 2);
     }
 
     #[tokio::test]
