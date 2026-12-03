@@ -1317,7 +1317,7 @@ pub async fn bind_owner_selected_shared_drive(
         facts.name == BICAMERAL_SHARED_DRIVE_NAME
             && facts
                 .created_time
-                .is_none_or(|created| created >= requested_at)
+                .map_or(true, |created| created >= requested_at)
     };
     if drive.id != drive_id
         || !drive.usable()
