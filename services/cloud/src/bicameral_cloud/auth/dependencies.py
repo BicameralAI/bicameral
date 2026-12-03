@@ -63,15 +63,7 @@ def _resolve_from_supabase(
     email: str = payload.get('email', '')
     metadata = payload.get('user_metadata') or {}
     display_name: str | None = metadata.get('full_name') or metadata.get('name')
-    email_verified = payload.get('email_verified')
-    if not isinstance(email_verified, bool):
-        email_verified = metadata.get('email_verified')
-    if not isinstance(email_verified, bool):
-        confirmed_at = payload.get('email_confirmed_at')
-        if 'email_confirmed_at' in payload:
-            email_verified = isinstance(confirmed_at, str) and bool(confirmed_at)
-        else:
-            email_verified = True
+    email_verified = _verified_email_claim(payload)
     user = AuthenticatedUser(
         user_id=user_id,
         email=email,
@@ -81,6 +73,23 @@ def _resolve_from_supabase(
     _require_design_partner_access(user, settings)
     store.upsert_user(user)
     return user
+
+
+def _verified_email_claim(payload: dict) -> bool:
+    """Fail-closed email verification from server-authoritative claims only.
+
+    Verified only when the validated payload carries an explicit boolean
+    ``email_verified: true`` or Supabase's server-set ``email_confirmed_at``
+    timestamp. An explicit non-true ``email_verified`` wins over the timestamp.
+    ``user_metadata`` is user-editable in Supabase and is never consulted, and
+    a missing claim is unverified. This verifies a Supabase account email only;
+    it is not evidence of a Google provider identity (issuer/subject).
+    """
+
+    if 'email_verified' in payload:
+        return payload['email_verified'] is True
+    confirmed_at = payload.get('email_confirmed_at')
+    return isinstance(confirmed_at, str) and bool(confirmed_at.strip())
 
 
 def _require_design_partner_access(

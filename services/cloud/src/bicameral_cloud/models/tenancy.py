@@ -81,7 +81,8 @@ class AuthenticatedUser(BaseModel):
     user_id: str
     email: str
     display_name: str | None = None
-    email_verified: bool = True
+    # Fail closed: an identity is unverified unless a resolver proves otherwise.
+    email_verified: bool = False
 
     @property
     def verified_email_domain(self) -> str | None:

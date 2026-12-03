@@ -318,6 +318,21 @@ class TestProductJoinTicketIssuance:
         assert response.status_code == 403
         assert response.json()["detail"]["code"] == "email_unverified"
 
+    def test_identity_without_verification_evidence_is_rejected(
+        self, join_client, store
+    ):
+        # No resolver proved verification: the model default must fail closed.
+        store.add_user(
+            "default-token",
+            AuthenticatedUser(user_id="acct-default", email=f"person@{DOMAIN}"),
+        )
+        response = join_client.post(
+            f"/api/v1/projects/{PRODUCT_ID}/join-ticket",
+            headers={"Authorization": "Bearer default-token"},
+        )
+        assert response.status_code == 403
+        assert response.json()["detail"]["code"] == "email_unverified"
+
     def test_cross_domain_and_cross_product_tenant_are_rejected(
         self, join_client, store, directory
     ):

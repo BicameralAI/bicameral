@@ -105,13 +105,22 @@ def seeded_store(store):
     """Store pre-seeded with typical team/user/pairing/session/workspace data."""
     # Users
     member = AuthenticatedUser(
-        user_id=USER_ID, email="member@example.com", display_name="Member"
+        user_id=USER_ID,
+        email="member@example.com",
+        display_name="Member",
+        email_verified=True,
     )
     owner = AuthenticatedUser(
-        user_id=OTHER_USER_ID, email="owner@example.com", display_name="Owner"
+        user_id=OTHER_USER_ID,
+        email="owner@example.com",
+        display_name="Owner",
+        email_verified=True,
     )
     outsider = AuthenticatedUser(
-        user_id=OUTSIDER_USER_ID, email="outsider@example.com", display_name="Outsider"
+        user_id=OUTSIDER_USER_ID,
+        email="outsider@example.com",
+        display_name="Outsider",
+        email_verified=True,
     )
     store.add_user(TOKEN_MEMBER, member)
     store.add_user(TOKEN_OWNER, owner)
