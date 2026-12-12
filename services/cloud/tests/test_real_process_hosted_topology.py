@@ -693,6 +693,95 @@ def test_daemon_enrolls_against_the_disposable_cloud(monkeypatch, tmp_path) -> N
     assert started[0]["BICAMERAL_CLOUD_ORIGIN"] == "http://127.0.0.1:4000"
 
 
+PROXY_NAMES = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+)
+
+
+def _assert_no_host_proxy(env: dict[str, str]) -> None:
+    assert [name for name in PROXY_NAMES if name in env] == []
+    assert env["NO_PROXY"] == "*"
+    assert env["no_proxy"] == "*"
+
+
+def test_credential_holding_processes_do_not_inherit_host_proxies(
+    monkeypatch, tmp_path
+) -> None:
+    module = _load_script()
+    for name in PROXY_NAMES:
+        monkeypatch.setenv(name, "http://203.0.113.10:8080")
+    monkeypatch.setenv("NO_PROXY", "example.invalid")
+    started: dict[str, dict[str, str]] = {}
+    ran: list[dict[str, str]] = []
+
+    def fake_start(name, command, *, cwd, env, log_dir):
+        started[name] = env
+        return SimpleNamespace(name=name)
+
+    def fake_run(command, *, env, **_kwargs):
+        ran.append(env)
+        stdout = json.dumps({"is_error": False, "tool_names": ["search"]})
+        return SimpleNamespace(stdout=stdout)
+
+    monkeypatch.setattr(module, "_start_process", fake_start)
+    monkeypatch.setattr(module, "_wait_http", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(module, "_run", fake_run)
+
+    module._start_daemon(
+        binary=tmp_path / "bicameral",
+        workspace=tmp_path,
+        home=tmp_path / "home",
+        name="daemon-a",
+        port=37373,
+        log_dir=tmp_path,
+        cloud_origin="http://127.0.0.1:4000",
+    )
+    module._start_cloud(
+        python=tmp_path / "python",
+        runtime_root=tmp_path,
+        cloud_root=tmp_path,
+        port=4000,
+        supabase={
+            "api_url": "http://127.0.0.1:54321",
+            "jwt_secret": "jwt",
+            "anon_key": "anon",
+            "service_key": "service",
+        },
+        log_dir=tmp_path,
+    )
+    module._mcp_call(
+        python=tmp_path / "python",
+        probe=tmp_path / "probe.py",
+        daemon_port=37373,
+        workspace=tmp_path,
+        tool_name="search",
+        arguments={},
+    )
+
+    assert set(started) == {"daemon-a", "cloud"}
+    for env in (*started.values(), *ran):
+        _assert_no_host_proxy(env)
+    assert started["daemon-a"]["BICAMERAL_CLOUD_ORIGIN"] == "http://127.0.0.1:4000"
+    assert started["cloud"]["SUPABASE_URL"] == "http://127.0.0.1:54321"
+
+
+def test_child_environment_keeps_other_host_settings(monkeypatch) -> None:
+    module = _load_script()
+    monkeypatch.setenv("HTTPS_PROXY", "http://203.0.113.10:8080")
+    monkeypatch.setenv("TOPOLOGY_UNRELATED_SETTING", "kept")
+
+    env = module._child_environment(HOME="/disposable")
+
+    assert env["TOPOLOGY_UNRELATED_SETTING"] == "kept"
+    assert env["HOME"] == "/disposable"
+    _assert_no_host_proxy(env)
+
+
 def _git(cwd: Path, *arguments: str) -> str:
     import subprocess
 

@@ -166,6 +166,8 @@ keep the test daemons away from your real entries. Without
 
 Harness HTTP requests carry the Cloud session and pairing credentials. They
 ignore `HTTP_PROXY` and `HTTPS_PROXY`, and the harness stops on any redirect.
+The daemons, Cloud and the MCP client are started without the host's proxy
+variables, because they send those credentials themselves.
 
 The generated runtime writes `version.json` with `source_repository`
 `BicameralAI/bicameral`, the commit as `source_revision`, and

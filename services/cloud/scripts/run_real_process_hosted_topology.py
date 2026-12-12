@@ -225,6 +225,29 @@ def _now() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+PROXY_ENVIRONMENT = frozenset(
+    {"http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy"}
+)
+
+
+def _child_environment(**overrides: str) -> dict[str, str]:
+    """Build the environment for a process that holds test credentials.
+
+    The daemons, Cloud and the MCP client send those credentials themselves,
+    so a host proxy setting must not reach them.
+    """
+
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name.lower() not in PROXY_ENVIRONMENT
+    }
+    env["NO_PROXY"] = "*"
+    env["no_proxy"] = "*"
+    env.update(overrides)
+    return env
+
+
 def _run_id() -> str:
     return datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ") + "-" + secrets.token_hex(4)
 
@@ -499,7 +522,7 @@ def _configure_workspace(
     name: str,
 ) -> str:
     home.mkdir(parents=True)
-    env = {**os.environ, "HOME": str(home)}
+    env = _child_environment(HOME=str(home))
     _run(
         [str(binary), "init", str(workspace)],
         cwd=workspace,
@@ -612,12 +635,11 @@ def _start_daemon(
 ) -> ManagedProcess:
     # The daemon enrolls its pairing with Cloud at approval. Without this it
     # would call the production Cloud origin.
-    env = {
-        **os.environ,
-        "HOME": str(home),
-        "RUST_LOG": "info",
-        "BICAMERAL_CLOUD_ORIGIN": cloud_origin,
-    }
+    env = _child_environment(
+        HOME=str(home),
+        RUST_LOG="info",
+        BICAMERAL_CLOUD_ORIGIN=cloud_origin,
+    )
     managed = _start_process(
         name,
         [str(binary), "--workspace", str(workspace), "gateway", "start"],
@@ -1407,14 +1429,13 @@ def _start_cloud(
     tls_key: Path | None = None,
     tls_certificate: Path | None = None,
 ) -> ManagedProcess:
-    env = {
-        **os.environ,
-        "PYTHONPATH": os.pathsep.join([str(runtime_root), str(cloud_root / "src")]),
-        "SUPABASE_URL": supabase["api_url"],
-        "SUPABASE_JWT_SECRET": supabase["jwt_secret"],
-        "SUPABASE_ANON_KEY": supabase["anon_key"],
-        "SUPABASE_SERVICE_KEY": supabase["service_key"],
-    }
+    env = _child_environment(
+        PYTHONPATH=os.pathsep.join([str(runtime_root), str(cloud_root / "src")]),
+        SUPABASE_URL=supabase["api_url"],
+        SUPABASE_JWT_SECRET=supabase["jwt_secret"],
+        SUPABASE_ANON_KEY=supabase["anon_key"],
+        SUPABASE_SERVICE_KEY=supabase["service_key"],
+    )
     if daemon_port is not None:
         env["BICAMERAL_DAEMON_PORT"] = str(daemon_port)
     if product_join_signing is not None:
@@ -1787,13 +1808,12 @@ def _mcp_call(
     arguments: dict[str, object],
 ) -> dict[str, object]:
     executable = python.parent / "bicameral-mcp"
-    env = {
-        **os.environ,
-        "BICAMERAL_DAEMON_URL": f"http://127.0.0.1:{daemon_port}",
-        "BICAMERAL_ACTOR_ID": "topology-mcp-client",
-        "BICAMERAL_WORKSPACE": str(workspace),
-        "BICAMERAL_POLICY_SCOPE": "default",
-    }
+    env = _child_environment(
+        BICAMERAL_DAEMON_URL=f"http://127.0.0.1:{daemon_port}",
+        BICAMERAL_ACTOR_ID="topology-mcp-client",
+        BICAMERAL_WORKSPACE=str(workspace),
+        BICAMERAL_POLICY_SCOPE="default",
+    )
     result = _run(
         [
             str(python),
